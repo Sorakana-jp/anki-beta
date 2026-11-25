@@ -52,6 +52,11 @@ final class StudyDocument {
     var createdAt: Date
     var updatedAt: Date
     var folder: Folder?
+    var lastZoomScale: Double = 1.0
+    var lastOffsetX: Double = 0.0
+    var lastOffsetY: Double = 0.0
+    var lastOpenedAt: Date?
+    var maskColorHex: String = "E53935"
 
     @Relationship(deleteRule: .cascade, inverse: \DocumentPage.document)
     var pages: [DocumentPage] = []
@@ -120,19 +125,39 @@ final class StudyMask {
     var isCovered: Bool = true
     var colorHex: String = StudyMask.defaultColorHex
     var createdAt: Date = Date.now
+    var isAuto: Bool = false
     var page: DocumentPage?
 
     var normalizedRect: CGRect {
         CGRect(x: x, y: y, width: width, height: height)
     }
 
-    init(normalizedRect rect: CGRect, colorHex: String = StudyMask.defaultColorHex) {
+    init(normalizedRect rect: CGRect, colorHex: String = StudyMask.defaultColorHex, isAuto: Bool = false) {
+        let clampedRect = StudyMask.clamp(rect)
+        self.x = clampedRect.minX
+        self.y = clampedRect.minY
+        self.width = clampedRect.width
+        self.height = clampedRect.height
+        self.colorHex = colorHex
+        self.isAuto = isAuto
+    }
+
+    func setNormalizedRect(_ rect: CGRect) {
+        let clampedRect = StudyMask.clamp(rect)
+        x = clampedRect.minX
+        y = clampedRect.minY
+        width = clampedRect.width
+        height = clampedRect.height
+    }
+
+    static func clamp(_ rect: CGRect) -> CGRect {
         let minX = min(max(rect.minX, 0), 1)
         let minY = min(max(rect.minY, 0), 1)
-        self.x = minX
-        self.y = minY
-        self.width = min(max(rect.width, 0), 1 - minX)
-        self.height = min(max(rect.height, 0), 1 - minY)
-        self.colorHex = colorHex
+        return CGRect(
+            x: minX,
+            y: minY,
+            width: min(max(rect.width, 0), 1 - minX),
+            height: min(max(rect.height, 0), 1 - minY)
+        )
     }
 }

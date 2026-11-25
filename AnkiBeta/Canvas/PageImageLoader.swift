@@ -1,7 +1,7 @@
 import ImageIO
 import UIKit
 
-enum PageSource: Hashable {
+enum PageSource: Hashable, Sendable {
     case image(URL)
     case pdf(URL, pageIndex: Int)
 
@@ -74,13 +74,13 @@ final class PageImageLoader {
     private func render(_ source: PageSource, aspectRatio: CGFloat, pixelWidth: CGFloat) -> UIImage? {
         switch source {
         case .image(let url):
-            return downsampledImage(at: url, maxPixelSize: Int(pixelWidth * max(1, aspectRatio)))
+            return Self.downsampledImage(at: url, maxPixelSize: Int(pixelWidth * max(1, aspectRatio)))
         case .pdf(let url, let pageIndex):
             return renderPDFPage(url: url, pageIndex: pageIndex, pixelWidth: pixelWidth)
         }
     }
 
-    private func downsampledImage(at url: URL, maxPixelSize: Int) -> UIImage? {
+    static func downsampledImage(at url: URL, maxPixelSize: Int) -> UIImage? {
         let sourceOptions = [kCGImageSourceShouldCache: false] as CFDictionary
         guard let source = CGImageSourceCreateWithURL(url as CFURL, sourceOptions) else { return nil }
         let options: [CFString: Any] = [
@@ -103,6 +103,10 @@ final class PageImageLoader {
 
     private func renderPDFPage(url: URL, pageIndex: Int, pixelWidth: CGFloat) -> UIImage? {
         guard let document = pdfDocument(at: url), let page = document.page(at: pageIndex + 1) else { return nil }
+        return Self.renderPDFPage(page, pixelWidth: pixelWidth)
+    }
+
+    static func renderPDFPage(_ page: CGPDFPage, pixelWidth: CGFloat) -> UIImage? {
         let nativeSize = PDFPageGeometry.displaySize(of: page)
         guard nativeSize.width > 0, nativeSize.height > 0 else { return nil }
 

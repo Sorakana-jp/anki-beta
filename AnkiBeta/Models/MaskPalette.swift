@@ -1,0 +1,21 @@
+import Foundation
+
+struct MaskColorOption: Identifiable, Hashable {
+    let name: String
+    let hex: String
+
+    var id: String { hex }
+}
+
+enum MaskPalette {
+    static let colors: [MaskColorOption] = [
+        MaskColorOption(name: "赤", hex: "E53935"),
+        MaskColorOption(name: "オレンジ", hex: "FB8C00"),
+        MaskColorOption(name: "黄", hex: "FDD835"),
+        MaskColorOption(name: "緑", hex: "43A047"),
+        MaskColorOption(name: "青", hex: "1E88E5"),
+        MaskColorOption(name: "紫", hex: "8E24AA"),
+        MaskColorOption(name: "黒", hex: "212121"),
+        MaskColorOption(name: "灰", hex: "9E9E9E")
+    ]
+}

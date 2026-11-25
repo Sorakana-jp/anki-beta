@@ -12,6 +12,7 @@ struct DocumentView: View {
     @State private var resetZoomToken = 0
     @State private var isShowingPhotoPicker = false
     @State private var isShowingFileImporter = false
+    @State private var isShowingDetection = false
     @State private var photoItems: [PhotosPickerItem] = []
     @State private var isImporting = false
     @State private var importMessage: String?
@@ -26,10 +27,25 @@ struct DocumentView: View {
                     isEditing: isEditingMasks,
                     selectedMaskID: selectedMaskID,
                     resetZoomToken: resetZoomToken,
+                    initialViewport: savedViewport,
                     onToggleMask: toggleMask,
                     onSelectMask: { selectedMaskID = $0 },
-                    onAddMask: addMask
+                    onAddMask: addMask,
+                    onUpdateMask: updateMask,
+                    onViewportChange: saveViewport
                 )
+            }
+        }
+        .safeAreaInset(edge: .top, spacing: 0) {
+            if isEditingMasks && !document.pages.isEmpty {
+                Text(editHint)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 6)
+                    .padding(.horizontal, 12)
+                    .background(.bar)
             }
         }
         .navigationTitle(document.name)
@@ -51,6 +67,9 @@ struct DocumentView: View {
         .onChange(of: photoItems) { _, items in
             importPhotos(items)
         }
+        .sheet(isPresented: $isShowingDetection) {
+            DetectionSheet(document: document)
+        }
         .overlay {
             if isImporting {
                 ProgressView("取り込み中…")
@@ -63,9 +82,20 @@ struct DocumentView: View {
         } message: {
             Text(importMessage ?? "")
         }
+        .onAppear {
+            document.lastOpenedAt = .now
+            try? modelContext.save()
+        }
     }
 
     // MARK: - Subviews
+
+    private var editHint: String {
+        if selectedMaskID == nil {
+            return "1本指でなぞってマスクを追加・タップで選択・2本指でスクロール"
+        }
+        return "ドラッグで移動・角の丸をドラッグで大きさ変更・空白をタップで選択解除"
+    }
 
     private var emptyState: some View {
         ContentUnavailableView {
@@ -111,9 +141,14 @@ struct DocumentView: View {
         ToolbarItemGroup(placement: .bottomBar) {
             if !document.pages.isEmpty {
                 if isEditingMasks {
-                    Text(selectedMaskID == nil ? "1本指でなぞって追加・2本指で移動" : "マスクを選択中")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
+                    Button {
+                        selectedMaskID = nil
+                        isShowingDetection = true
+                    } label: {
+                        Label("自動検出", systemImage: "wand.and.stars")
+                    }
+                    Spacer()
+                    colorMenu
                     Spacer()
                     Button(role: .destructive) {
                         deleteSelectedMask()
@@ -129,6 +164,26 @@ struct DocumentView: View {
                     Button("すべて表示") { setAllMasks(covered: false) }
                 }
             }
+        }
+    }
+
+    private var colorMenu: some View {
+        Menu {
+            Section(selectedMaskID == nil ? "すべてのマスクの色" : "選択中のマスクの色") {
+                ForEach(MaskPalette.colors) { option in
+                    Button {
+                        applyColor(option.hex)
+                    } label: {
+                        if currentColorHex == option.hex {
+                            Label(option.name, systemImage: "checkmark")
+                        } else {
+                            Text(option.name)
+                        }
+                    }
+                }
+            }
+        } label: {
+            Label("色", systemImage: "paintpalette")
         }
     }
 
@@ -152,6 +207,21 @@ struct DocumentView: View {
                     }
             )
         }
+    }
+
+    private var savedViewport: CanvasViewport {
+        CanvasViewport(
+            zoomScale: CGFloat(document.lastZoomScale),
+            offsetFractionX: CGFloat(document.lastOffsetX),
+            offsetFractionY: CGFloat(document.lastOffsetY)
+        )
+    }
+
+    private var currentColorHex: String {
+        if let id = selectedMaskID, let mask = findMask(id: id) {
+            return mask.colorHex
+        }
+        return document.maskColorHex
     }
 
     private var allowedFileTypes: [UTType] {
@@ -186,17 +256,39 @@ struct DocumentView: View {
 
     private func addMask(pageID: UUID, rect: CGRect) {
         guard let page = document.pages.first(where: { $0.uuid == pageID }) else { return }
-        let mask = StudyMask(normalizedRect: rect)
+        let mask = StudyMask(normalizedRect: rect, colorHex: document.maskColorHex)
         modelContext.insert(mask)
         page.masks.append(mask)
         selectedMaskID = mask.uuid
         saveChanges()
     }
 
+    private func updateMask(_ id: UUID, rect: CGRect) {
+        guard let target = findMask(id: id) else { return }
+        target.setNormalizedRect(rect)
+        target.isAuto = false
+        saveChanges()
+    }
+
     private func deleteSelectedMask() {
         guard let id = selectedMaskID, let target = findMask(id: id) else { return }
+        target.page?.masks.removeAll { $0.uuid == id }
         modelContext.delete(target)
         selectedMaskID = nil
+        saveChanges()
+    }
+
+    private func applyColor(_ hex: String) {
+        if let id = selectedMaskID, let target = findMask(id: id) {
+            target.colorHex = hex
+        } else {
+            document.maskColorHex = hex
+            for page in document.pages {
+                for mask in page.masks {
+                    mask.colorHex = hex
+                }
+            }
+        }
         saveChanges()
     }
 
@@ -207,6 +299,13 @@ struct DocumentView: View {
             }
         }
         saveChanges()
+    }
+
+    private func saveViewport(_ viewport: CanvasViewport) {
+        document.lastZoomScale = Double(viewport.zoomScale)
+        document.lastOffsetX = Double(viewport.offsetFractionX)
+        document.lastOffsetY = Double(viewport.offsetFractionY)
+        try? modelContext.save()
     }
 
     private func saveChanges() {
