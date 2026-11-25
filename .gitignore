@@ -1,0 +1,14 @@
+# Xcode
+DerivedData/
+build/
+*.xcuserstate
+xcuserdata/
+*.xcscmblueprint
+*.xccheckout
+
+# ios-builder
+dist/
+
+# OS
+.DS_Store
+Thumbs.db
