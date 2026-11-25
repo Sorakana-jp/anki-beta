@@ -1,0 +1,21 @@
+{
+  "project": "AnkiBeta",
+  "platform": "ios",
+  "github": {
+    "owner": "Sorakana-hacker",
+    "repo": "anki-beta"
+  },
+  "provider": "github",
+  "codemagic": {},
+  "bitrise": {},
+  "ios": {
+    "scheme": "AnkiBeta",
+    "bundleId": "com.sorakana.ankibeta"
+  },
+  "flutter": {
+    "watch": {}
+  },
+  "reactNative": {},
+  "kmp": {},
+  "mobai": {}
+}
