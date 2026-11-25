@@ -7,6 +7,6 @@ struct AnkiBetaApp: App {
         WindowGroup {
             HomeView()
         }
-        .modelContainer(for: [Folder.self, StudyDocument.self])
+        .modelContainer(for: [Folder.self, StudyDocument.self, DocumentPage.self, StudyMask.self])
     }
 }
