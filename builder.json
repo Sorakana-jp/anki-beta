@@ -17,5 +17,10 @@
   },
   "reactNative": {},
   "kmp": {},
-  "mobai": {}
+  "mobai": {},
+  "profiles": {
+    "development": {
+      "distribution": "development"
+    }
+  }
 }

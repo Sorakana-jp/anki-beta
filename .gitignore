@@ -9,6 +9,13 @@ xcuserdata/
 # ios-builder
 dist/
 
+# Signing secrets (never commit)
+*.p12
+*.key
+*.cer
+*.mobileprovision
+ios-signing*
+
 # OS
 .DS_Store
 Thumbs.db
