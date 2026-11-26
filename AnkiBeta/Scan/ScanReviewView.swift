@@ -7,11 +7,6 @@ struct ScanReviewEntry: Identifiable, Sendable {
     var adjustment: ImageAdjustment
 }
 
-enum ScanReviewTab: Hashable {
-    case crop
-    case tone
-}
-
 /// Correction review for every scanned image; swipe sideways to switch images like the Photos app.
 struct ScanReviewView: View {
     @Environment(\.dismiss) private var dismiss
@@ -20,9 +15,6 @@ struct ScanReviewView: View {
 
     @State private var adjustments: [UUID: ImageAdjustment]
     @State private var selection: UUID
-    @State private var tab: ScanReviewTab = .crop
-    @State private var detectingID: UUID?
-    @State private var messages: [UUID: String] = [:]
 
     init(entries: [ScanReviewEntry], initialID: UUID?, onSave: @escaping ([UUID: ImageAdjustment]) -> Void) {
         self.entries = entries
@@ -39,17 +31,9 @@ struct ScanReviewView: View {
     var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
-                Picker("編集", selection: $tab) {
-                    Text("トリミング・台形補正").tag(ScanReviewTab.crop)
-                    Text("色・回転").tag(ScanReviewTab.tone)
-                }
-                .pickerStyle(.segmented)
-                .padding(.horizontal)
-                .padding(.vertical, 8)
-
                 TabView(selection: $selection) {
                     ForEach(entries) { entry in
-                        ScanReviewPage(url: entry.url, adjustment: binding(for: entry.id), tab: tab)
+                        ScanReviewPage(url: entry.url, adjustment: binding(for: entry.id))
                             .tag(entry.id)
                     }
                 }
@@ -59,7 +43,8 @@ struct ScanReviewView: View {
                 .background(Color(uiColor: .secondarySystemBackground))
 
                 controls
-                    .padding()
+                    .padding(.horizontal)
+                    .padding(.vertical, 10)
                     .frame(maxWidth: .infinity)
                     .background(.bar)
             }
@@ -98,128 +83,77 @@ struct ScanReviewView: View {
         binding(for: selection)
     }
 
-    @ViewBuilder
     private var controls: some View {
-        switch tab {
-        case .crop:
-            VStack(spacing: 10) {
-                Text(messages[selection] ?? "四隅の丸をドラッグして紙の輪郭に合わせてください。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
-                HStack {
-                    Button {
-                        detect()
-                    } label: {
-                        if detectingID == selection {
-                            ProgressView()
-                        } else {
-                            Label("輪郭を自動検出", systemImage: "viewfinder")
-                        }
-                    }
-                    .buttonStyle(.bordered)
-                    .disabled(detectingID != nil)
-                    Spacer()
-                    Button {
-                        current.wrappedValue.quad = .full
-                        messages[selection] = nil
-                    } label: {
-                        Label("全体を使う", systemImage: "arrow.up.left.and.arrow.down.right")
-                    }
-                    .buttonStyle(.bordered)
+        VStack(spacing: 10) {
+            Picker("補正", selection: current.filter) {
+                ForEach(ToneFilter.allCases, id: \.self) { filter in
+                    Text(filter.title).tag(filter)
                 }
             }
-        case .tone:
-            VStack(spacing: 12) {
-                Picker("補正", selection: current.filter) {
-                    ForEach(ToneFilter.allCases, id: \.self) { filter in
-                        Text(filter.title).tag(filter)
-                    }
-                }
-                .pickerStyle(.segmented)
+            .pickerStyle(.segmented)
+            HStack(spacing: 16) {
                 sliderRow("明るさ", value: current.brightness, range: -0.3...0.3)
                 sliderRow("コントラスト", value: current.contrast, range: 0.6...1.8)
-                HStack {
-                    Button {
-                        current.wrappedValue.quarterTurns = (current.wrappedValue.quarterTurns + 1) % 4
-                    } label: {
-                        Label("右に回転", systemImage: "rotate.right")
-                    }
-                    .buttonStyle(.bordered)
-                    Spacer()
-                    Button("色をリセット") {
-                        current.wrappedValue.filter = .original
-                        current.wrappedValue.brightness = 0
-                        current.wrappedValue.contrast = 1
-                    }
-                    .buttonStyle(.bordered)
+            }
+            HStack(spacing: 8) {
+                Button {
+                    current.wrappedValue.quarterTurns = (current.wrappedValue.quarterTurns + 1) % 4
+                } label: {
+                    Label("右に回転", systemImage: "rotate.right")
+                }
+                Spacer(minLength: 0)
+                Button("色をリセット") {
+                    current.wrappedValue.filter = .original
+                    current.wrappedValue.brightness = 0
+                    current.wrappedValue.contrast = 1
+                }
+                Spacer(minLength: 0)
+                Button {
+                    current.wrappedValue.quad = .full
+                } label: {
+                    Label("全体を使う", systemImage: "arrow.up.left.and.arrow.down.right")
                 }
             }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .lineLimit(1)
         }
     }
 
     private func sliderRow(_ title: String, value: Binding<Double>, range: ClosedRange<Double>) -> some View {
-        HStack {
+        VStack(alignment: .leading, spacing: 0) {
             Text(title)
-                .font(.subheadline)
-                .frame(width: 96, alignment: .leading)
+                .font(.caption)
+                .foregroundStyle(.secondary)
             Slider(value: value, in: range)
-        }
-    }
-
-    private func detect() {
-        guard let entry = entries.first(where: { $0.id == selection }) else { return }
-        let id = entry.id
-        let url = entry.url
-        detectingID = id
-        messages[id] = nil
-        Task {
-            let quad = await Task.detached(priority: .userInitiated) {
-                ImportThumbnailer.detectQuad(at: url)
-            }.value
-            detectingID = nil
-            if let quad {
-                adjustments[id]?.quad = quad
-                messages[id] = "輪郭を検出しました。必要に応じて四隅を調整してください。"
-            } else {
-                messages[id] = "紙の輪郭が見つかりませんでした。四隅を手動で合わせてください。"
-            }
+                .accessibilityLabel(title)
         }
     }
 }
 
 private struct ScanReviewPage: View {
     private struct PreviewKey: Equatable {
-        let adjustment: ImageAdjustment
-        let isToneTab: Bool
+        let tone: ImageAdjustment
         let hasBaseImage: Bool
+    }
+
+    private struct Preview {
+        let image: UIImage
+        let quarterTurns: Int
     }
 
     let url: URL
     @Binding var adjustment: ImageAdjustment
-    let tab: ScanReviewTab
 
     @State private var baseImage: UIImage?
-    @State private var previewImage: UIImage?
+    @State private var preview: Preview?
     @State private var failed = false
 
     var body: some View {
         ZStack {
-            if let baseImage {
-                switch tab {
-                case .crop:
-                    QuadEditor(image: baseImage, quad: $adjustment.quad)
-                        .padding(28)
-                case .tone:
-                    if let previewImage {
-                        Image(uiImage: previewImage)
-                            .resizable()
-                            .scaledToFit()
-                            .padding(16)
-                    } else {
-                        ProgressView()
-                    }
-                }
+            if let preview {
+                CropRectEditor(image: preview.image, quarterTurns: preview.quarterTurns, quad: $adjustment.quad)
+                    .padding(28)
             } else if failed {
                 Text("画像を読み込めませんでした。")
                     .foregroundStyle(.secondary)
@@ -230,13 +164,20 @@ private struct ScanReviewPage: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .padding(.bottom, 24)
         .task { await loadBaseImage() }
-        .task(id: PreviewKey(adjustment: adjustment, isToneTab: tab == .tone, hasBaseImage: baseImage != nil)) {
+        .task(id: PreviewKey(tone: toneAdjustment, hasBaseImage: baseImage != nil)) {
             await renderPreview()
         }
         .onDisappear {
             baseImage = nil
-            previewImage = nil
+            preview = nil
         }
+    }
+
+    /// Colour and rotation only; the crop is drawn as an overlay so the whole image stays visible.
+    private var toneAdjustment: ImageAdjustment {
+        var value = adjustment
+        value.quad = .full
+        return value
     }
 
     private func loadBaseImage() async {
@@ -250,46 +191,68 @@ private struct ScanReviewPage: View {
     }
 
     private func renderPreview() async {
-        guard tab == .tone, let cgImage = baseImage?.cgImage else { return }
-        try? await Task.sleep(for: .milliseconds(60))
+        guard let cgImage = baseImage?.cgImage else { return }
+        if preview != nil {
+            try? await Task.sleep(for: .milliseconds(60))
+        }
         guard !Task.isCancelled else { return }
-        let current = adjustment
+        let current = toneAdjustment
         let rendered = await Task.detached(priority: .userInitiated) {
             ImageAdjuster.render(current, image: cgImage)
         }.value
         guard !Task.isCancelled, let rendered else { return }
-        previewImage = UIImage(cgImage: rendered)
+        preview = Preview(image: UIImage(cgImage: rendered), quarterTurns: ((current.quarterTurns % 4) + 4) % 4)
     }
 }
 
-private struct QuadEditor: View {
+/// Rectangular trimming frame drawn over the colour/rotation preview. The inside is left unpainted.
+private struct CropRectEditor: View {
     let image: UIImage
+    let quarterTurns: Int
     @Binding var quad: Quad
+
+    @State private var moveStart: CGRect?
+
+    private static let minimumSize: CGFloat = 0.08
+    private static let space = "cropRectEditor"
 
     var body: some View {
         GeometryReader { geometry in
             let frame = Self.fittedRect(for: image.size, in: geometry.size)
-            let points = (0..<4).map { index in
-                CGPoint(
-                    x: frame.minX + quad[index].x * frame.width,
-                    y: frame.minY + quad[index].y * frame.height
-                )
-            }
+            let rect = displayRect
+            let box = CGRect(
+                x: frame.minX + rect.minX * frame.width,
+                y: frame.minY + rect.minY * frame.height,
+                width: rect.width * frame.width,
+                height: rect.height * frame.height
+            )
+            let corners = [
+                CGPoint(x: box.minX, y: box.minY),
+                CGPoint(x: box.maxX, y: box.minY),
+                CGPoint(x: box.maxX, y: box.maxY),
+                CGPoint(x: box.minX, y: box.maxY)
+            ]
             ZStack {
                 Image(uiImage: image)
                     .resizable()
                     .frame(width: frame.width, height: frame.height)
                     .position(x: frame.midX, y: frame.midY)
                 Path { path in
-                    path.addLines(points)
-                    path.closeSubpath()
+                    path.addRect(frame)
+                    path.addRect(box)
                 }
-                .fill(Color.accentColor.opacity(0.16))
-                Path { path in
-                    path.addLines(points)
-                    path.closeSubpath()
-                }
-                .stroke(Color.accentColor, lineWidth: 2)
+                .fill(Color.black.opacity(0.35), style: FillStyle(eoFill: true))
+                .allowsHitTesting(false)
+                Color.clear
+                    .contentShape(Rectangle())
+                    .frame(width: box.width, height: box.height)
+                    .position(x: box.midX, y: box.midY)
+                    .gesture(moveGesture(frame: frame))
+                Rectangle()
+                    .stroke(Color.accentColor, lineWidth: 2)
+                    .frame(width: box.width, height: box.height)
+                    .position(x: box.midX, y: box.midY)
+                    .allowsHitTesting(false)
                 ForEach(0..<4, id: \.self) { index in
                     Circle()
                         .fill(Color.white)
@@ -297,20 +260,87 @@ private struct QuadEditor: View {
                         .frame(width: 26, height: 26)
                         .contentShape(Circle().inset(by: -14))
                         .highPriorityGesture(
-                            DragGesture(minimumDistance: 0, coordinateSpace: .named("quadEditor"))
+                            DragGesture(minimumDistance: 0, coordinateSpace: .named(Self.space))
                                 .onChanged { value in
-                                    quad[index] = CGPoint(
+                                    let point = CGPoint(
                                         x: min(max((value.location.x - frame.minX) / max(frame.width, 1), 0), 1),
                                         y: min(max((value.location.y - frame.minY) / max(frame.height, 1), 0), 1)
                                     )
+                                    setDisplayRect(Self.resized(displayRect, corner: index, to: point))
                                 }
                         )
-                        .position(points[index])
+                        .position(corners[index])
                 }
             }
             .frame(width: geometry.size.width, height: geometry.size.height)
-            .coordinateSpace(name: "quadEditor")
+            .coordinateSpace(name: Self.space)
         }
+    }
+
+    /// Long-press then drag inside the frame to move it, so a plain swipe still switches images.
+    private func moveGesture(frame: CGRect) -> some Gesture {
+        LongPressGesture(minimumDuration: 0.25)
+            .sequenced(before: DragGesture(minimumDistance: 0, coordinateSpace: .named(Self.space)))
+            .onChanged { value in
+                switch value {
+                case .second(true, let drag?):
+                    let start = moveStart ?? displayRect
+                    if moveStart == nil { moveStart = start }
+                    let dx = drag.translation.width / max(frame.width, 1)
+                    let dy = drag.translation.height / max(frame.height, 1)
+                    let x = min(max(start.minX + dx, 0), 1 - start.width)
+                    let y = min(max(start.minY + dy, 0), 1 - start.height)
+                    setDisplayRect(CGRect(x: x, y: y, width: start.width, height: start.height))
+                case .second(true, nil):
+                    moveStart = displayRect
+                default:
+                    break
+                }
+            }
+            .onEnded { _ in moveStart = nil }
+    }
+
+    /// Crop rectangle in the rotated preview's normalized coordinates.
+    private var displayRect: CGRect {
+        Self.rotated(quad.boundingRect, clockwiseTurns: quarterTurns)
+    }
+
+    private func setDisplayRect(_ rect: CGRect) {
+        quad = Quad(rect: Self.rotated(rect, clockwiseTurns: (4 - quarterTurns) % 4))
+    }
+
+    private static func rotated(_ rect: CGRect, clockwiseTurns: Int) -> CGRect {
+        var result = rect
+        for _ in 0..<(((clockwiseTurns % 4) + 4) % 4) {
+            result = CGRect(x: 1 - result.maxY, y: result.minX, width: result.height, height: result.width)
+        }
+        return result
+    }
+
+    private static func resized(_ rect: CGRect, corner: Int, to point: CGPoint) -> CGRect {
+        var minX = rect.minX
+        var minY = rect.minY
+        var maxX = rect.maxX
+        var maxY = rect.maxY
+        switch corner {
+        case 0:
+            minX = min(point.x, maxX - minimumSize)
+            minY = min(point.y, maxY - minimumSize)
+        case 1:
+            maxX = max(point.x, minX + minimumSize)
+            minY = min(point.y, maxY - minimumSize)
+        case 2:
+            maxX = max(point.x, minX + minimumSize)
+            maxY = max(point.y, minY + minimumSize)
+        default:
+            minX = min(point.x, maxX - minimumSize)
+            maxY = max(point.y, minY + minimumSize)
+        }
+        minX = max(minX, 0)
+        minY = max(minY, 0)
+        maxX = min(maxX, 1)
+        maxY = min(maxY, 1)
+        return CGRect(x: minX, y: minY, width: maxX - minX, height: maxY - minY)
     }
 
     private static func fittedRect(for imageSize: CGSize, in container: CGSize) -> CGRect {

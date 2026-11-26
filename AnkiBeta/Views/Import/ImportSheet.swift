@@ -477,7 +477,7 @@ struct ImportSheet: View {
     private var modeFooter: String {
         switch mode {
         case .image:
-            "取り込んだ画像を自動でトリミング・読みやすく補正し、補正画面で確認できます。PDFは画像として取り込みます。"
+            "取り込んだ画像を自動でトリミング・補正し、補正画面で確認できます。PDFは画像として取り込みます。"
         case .material:
             "画像やPDFを補正せず、そのまま取り込みます。"
         }

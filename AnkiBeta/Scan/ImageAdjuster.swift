@@ -44,6 +44,26 @@ struct Quad: Equatable, Sendable {
     }
 }
 
+extension Quad {
+    /// Axis-aligned rectangle in normalized, top-left-origin coordinates.
+    init(rect: CGRect) {
+        self.init(
+            topLeft: CGPoint(x: rect.minX, y: rect.minY),
+            topRight: CGPoint(x: rect.maxX, y: rect.minY),
+            bottomRight: CGPoint(x: rect.maxX, y: rect.maxY),
+            bottomLeft: CGPoint(x: rect.minX, y: rect.maxY)
+        )
+    }
+
+    var boundingRect: CGRect {
+        let xs = (0..<4).map { min(max(self[$0].x, 0), 1) }
+        let ys = (0..<4).map { min(max(self[$0].y, 0), 1) }
+        let minX = xs.min() ?? 0
+        let minY = ys.min() ?? 0
+        return CGRect(x: minX, y: minY, width: (xs.max() ?? 1) - minX, height: (ys.max() ?? 1) - minY)
+    }
+}
+
 enum ToneFilter: String, CaseIterable, Sendable {
     case original
     case enhance
@@ -51,7 +71,7 @@ enum ToneFilter: String, CaseIterable, Sendable {
     var title: String {
         switch self {
         case .original: "そのまま"
-        case .enhance: "読みやすく補正"
+        case .enhance: "補正"
         }
     }
 }
@@ -74,21 +94,15 @@ enum ImageAdjuster {
         let inputExtent = input.extent
 
         if !adjustment.quad.isFull {
-            func point(_ normalized: CGPoint) -> CGPoint {
-                CGPoint(
-                    x: inputExtent.minX + normalized.x * inputExtent.width,
-                    y: inputExtent.minY + (1 - normalized.y) * inputExtent.height
-                )
-            }
-            let filter = CIFilter.perspectiveCorrection()
-            filter.inputImage = image
-            filter.topLeft = point(adjustment.quad.topLeft)
-            filter.topRight = point(adjustment.quad.topRight)
-            filter.bottomRight = point(adjustment.quad.bottomRight)
-            filter.bottomLeft = point(adjustment.quad.bottomLeft)
-            filter.crop = true
-            if let output = filter.outputImage, output.extent.width >= 8, output.extent.height >= 8 {
-                image = output
+            let rect = adjustment.quad.boundingRect
+            let cropRect = CGRect(
+                x: inputExtent.minX + rect.minX * inputExtent.width,
+                y: inputExtent.minY + (1 - rect.maxY) * inputExtent.height,
+                width: rect.width * inputExtent.width,
+                height: rect.height * inputExtent.height
+            ).integral.intersection(inputExtent)
+            if cropRect.width >= 8, cropRect.height >= 8 {
+                image = image.cropped(to: cropRect)
             }
         }
 

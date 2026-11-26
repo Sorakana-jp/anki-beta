@@ -71,6 +71,12 @@ private enum NamePrompt {
     }
 }
 
+private struct MoveRequest: Identifiable {
+    let id = UUID()
+    let items: [LibraryItem]
+    let isBulk: Bool
+}
+
 struct FolderContentView: View {
     @Environment(\.modelContext) private var modelContext
     let folder: Folder?
@@ -81,10 +87,13 @@ struct FolderContentView: View {
 
     @State private var namePrompt: NamePrompt?
     @State private var nameText = ""
-    @State private var moveTarget: LibraryItem?
+    @State private var moveTarget: MoveRequest?
     @State private var deleteTarget: LibraryItem?
     @State private var importRequest: ImportRequest?
     @State private var pendingOpenDocument: StudyDocument?
+    @State private var isSelecting = false
+    @State private var selectedIDs: Set<PersistentIdentifier> = []
+    @State private var isConfirmingBulkDelete = false
 
     var body: some View {
         Group {
@@ -99,30 +108,53 @@ struct FolderContentView: View {
                     if !subfolders.isEmpty {
                         Section("フォルダ") {
                             ForEach(subfolders) { subfolder in
-                                NavigationLink(value: LibraryRoute.folder(subfolder)) {
+                                libraryRow(.folder(subfolder), route: .folder(subfolder)) {
                                     FolderRow(folder: subfolder)
                                 }
-                                .contextMenu { itemActions(.folder(subfolder)) }
-                                .swipeActions(edge: .trailing) { swipeActions(.folder(subfolder)) }
                             }
                         }
                     }
                     if !documents.isEmpty {
                         Section("ファイル") {
                             ForEach(documents) { document in
-                                NavigationLink(value: LibraryRoute.document(document)) {
+                                libraryRow(.document(document), route: .document(document)) {
                                     DocumentRow(document: document)
                                 }
-                                .contextMenu { itemActions(.document(document)) }
-                                .swipeActions(edge: .trailing) { swipeActions(.document(document)) }
                             }
                         }
                     }
                 }
             }
         }
-        .navigationTitle(folder?.name ?? "暗記ノート")
+        .navigationTitle(isSelecting ? "\(selectedIDs.count)件選択" : (folder?.name ?? "暗記ノート"))
+        .navigationBarBackButtonHidden(isSelecting)
         .toolbar {
+            if isSelecting {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button(isAllSelected ? "選択解除" : "すべて選択") { toggleSelectAll() }
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("完了") { endSelection() }
+                        .fontWeight(.semibold)
+                }
+                ToolbarItemGroup(placement: .bottomBar) {
+                    Button {
+                        moveTarget = MoveRequest(items: selectedItems, isBulk: true)
+                    } label: {
+                        Label("移動", systemImage: "folder")
+                            .labelStyle(.titleAndIcon)
+                    }
+                    .disabled(selectedIDs.isEmpty)
+                    Spacer()
+                    Button(role: .destructive) {
+                        isConfirmingBulkDelete = true
+                    } label: {
+                        Label("削除", systemImage: "trash")
+                            .labelStyle(.titleAndIcon)
+                    }
+                    .disabled(selectedIDs.isEmpty)
+                }
+            } else {
             ToolbarItem(placement: .topBarTrailing) {
                 Menu {
                     ForEach(DocumentMode.allCases, id: \.self) { mode in
@@ -142,6 +174,7 @@ struct FolderContentView: View {
                     Image(systemName: "plus")
                 }
             }
+            }
         }
         .alert(namePrompt?.title ?? "", isPresented: isShowingPrompt) {
             TextField(namePrompt?.placeholder ?? "", text: $nameText)
@@ -160,9 +193,20 @@ struct FolderContentView: View {
         } message: {
             Text(deleteMessage)
         }
-        .sheet(item: $moveTarget) { item in
-            MoveSheet(item: item) { destination in
-                move(item, to: destination)
+        .confirmationDialog(
+            "\(selectedItems.count)件の項目を削除しますか？",
+            isPresented: $isConfirmingBulkDelete,
+            titleVisibility: .visible
+        ) {
+            Button("削除", role: .destructive) { performBulkDelete() }
+            Button("キャンセル", role: .cancel) {}
+        } message: {
+            Text(bulkDeleteMessage)
+        }
+        .sheet(item: $moveTarget) { request in
+            MoveSheet(items: request.items) { destination in
+                move(request.items, to: destination)
+                if request.isBulk { endSelection() }
             }
         }
         .sheet(item: $importRequest, onDismiss: openPendingDocument) { request in
@@ -229,14 +273,49 @@ struct FolderContentView: View {
     // MARK: - Row actions
 
     @ViewBuilder
+    private func libraryRow<Content: View>(
+        _ item: LibraryItem,
+        route: LibraryRoute,
+        @ViewBuilder content: () -> Content
+    ) -> some View {
+        if isSelecting {
+            let isSelected = selectedIDs.contains(item.id)
+            Button {
+                toggleSelection(item)
+            } label: {
+                HStack(spacing: 12) {
+                    Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                        .font(.title3)
+                        .foregroundStyle(isSelected ? Color.accentColor : Color.secondary)
+                    content()
+                    Spacer(minLength: 0)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+        } else {
+            NavigationLink(value: route) {
+                content()
+            }
+            .contextMenu { itemActions(item) }
+            .swipeActions(edge: .trailing) { swipeActions(item) }
+        }
+    }
+
+    @ViewBuilder
     private func itemActions(_ item: LibraryItem) -> some View {
+        Button {
+            beginSelection(with: item)
+        } label: {
+            Label("選択", systemImage: "checkmark.circle")
+        }
         Button {
             showPrompt(.rename(item), text: item.name)
         } label: {
             Label("名前を変更", systemImage: "pencil")
         }
         Button {
-            moveTarget = item
+            moveTarget = MoveRequest(items: [item], isBulk: false)
         } label: {
             Label("移動", systemImage: "folder")
         }
@@ -256,7 +335,7 @@ struct FolderContentView: View {
         }
         .tint(.red)
         Button {
-            moveTarget = item
+            moveTarget = MoveRequest(items: [item], isBulk: false)
         } label: {
             Label("移動", systemImage: "folder")
         }
@@ -296,18 +375,26 @@ struct FolderContentView: View {
         namePrompt = nil
     }
 
-    private func move(_ item: LibraryItem, to destination: Folder?) {
-        switch item {
-        case .folder(let target):
-            target.parent = destination
-        case .document(let target):
-            target.folder = destination
+    private func move(_ items: [LibraryItem], to destination: Folder?) {
+        for item in items {
+            switch item {
+            case .folder(let target):
+                target.parent = destination
+            case .document(let target):
+                target.folder = destination
+            }
         }
         try? modelContext.save()
     }
 
     private func performDelete() {
         guard let item = deleteTarget else { return }
+        delete(item)
+        try? modelContext.save()
+        deleteTarget = nil
+    }
+
+    private func delete(_ item: LibraryItem) {
         switch item {
         case .folder(let target):
             deleteFolderRecursively(target)
@@ -315,8 +402,67 @@ struct FolderContentView: View {
             FileStore.deleteFiles(for: target.uuid)
             modelContext.delete(target)
         }
+    }
+
+    // MARK: - Multiple selection
+
+    private var allItems: [LibraryItem] {
+        subfolders.map { LibraryItem.folder($0) } + documents.map { LibraryItem.document($0) }
+    }
+
+    private var selectedItems: [LibraryItem] {
+        allItems.filter { selectedIDs.contains($0.id) }
+    }
+
+    private var isAllSelected: Bool {
+        !allItems.isEmpty && selectedItems.count == allItems.count
+    }
+
+    private func beginSelection(with item: LibraryItem) {
+        selectedIDs = [item.id]
+        isSelecting = true
+    }
+
+    private func endSelection() {
+        isSelecting = false
+        selectedIDs = []
+    }
+
+    private func toggleSelection(_ item: LibraryItem) {
+        if selectedIDs.contains(item.id) {
+            selectedIDs.remove(item.id)
+        } else {
+            selectedIDs.insert(item.id)
+        }
+    }
+
+    private func toggleSelectAll() {
+        selectedIDs = isAllSelected ? [] : Set(allItems.map(\.id))
+    }
+
+    private var bulkDeleteMessage: String {
+        var fileCount = 0
+        var hasFolder = false
+        for item in selectedItems {
+            switch item {
+            case .folder(let target):
+                hasFolder = true
+                fileCount += Self.documentCount(in: target)
+            case .document:
+                fileCount += 1
+            }
+        }
+        return hasFolder
+            ? "選択したフォルダ内も含め、ファイル\(fileCount)件が削除されます。この操作は取り消せません。"
+            : "マスクや学習状態も削除されます。この操作は取り消せません。"
+    }
+
+    private func performBulkDelete() {
+        for item in selectedItems {
+            delete(item)
+        }
         try? modelContext.save()
-        deleteTarget = nil
+        endSelection()
     }
 
     private func deleteFolderRecursively(_ target: Folder) {
@@ -442,7 +588,7 @@ private struct DocumentThumbnail: View {
 private struct MoveSheet: View {
     @Environment(\.dismiss) private var dismiss
     @Query private var allFolders: [Folder]
-    let item: LibraryItem
+    let items: [LibraryItem]
     let onMove: (Folder?) -> Void
 
     var body: some View {
@@ -467,7 +613,7 @@ private struct MoveSheet: View {
                     .disabled(entry.folder.persistentModelID == currentParentID)
                 }
             }
-            .navigationTitle("「\(item.name)」の移動先")
+            .navigationTitle(title)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -477,22 +623,33 @@ private struct MoveSheet: View {
         }
     }
 
+    private var title: String {
+        if items.count == 1, let item = items.first {
+            return "「\(item.name)」の移動先"
+        }
+        return "\(items.count)件の移動先"
+    }
+
     private var currentParentID: PersistentIdentifier? {
+        guard let item = items.first else { return nil }
         switch item {
-        case .folder(let folder): folder.parent?.persistentModelID
-        case .document(let document): document.folder?.persistentModelID
+        case .folder(let folder): return folder.parent?.persistentModelID
+        case .document(let document): return document.folder?.persistentModelID
         }
     }
 
-    private var excludedID: PersistentIdentifier? {
-        if case .folder(let folder) = item { return folder.persistentModelID }
-        return nil
+    /// Selected folders (and, by skipping their subtrees, everything inside them) can't be destinations.
+    private var excludedIDs: Set<PersistentIdentifier> {
+        Set(items.compactMap { item in
+            if case .folder(let folder) = item { return folder.persistentModelID }
+            return nil
+        })
     }
 
     private var entries: [(folder: Folder, depth: Int)] {
         var result: [(folder: Folder, depth: Int)] = []
         func visit(_ folders: [Folder], depth: Int) {
-            for folder in Self.sorted(folders) where folder.persistentModelID != excludedID {
+            for folder in Self.sorted(folders) where !excludedIDs.contains(folder.persistentModelID) {
                 result.append((folder, depth))
                 visit(folder.subfolders, depth: depth + 1)
             }
