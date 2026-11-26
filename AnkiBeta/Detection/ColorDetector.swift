@@ -69,51 +69,55 @@ enum DetectionColor: String, CaseIterable, Identifiable, Sendable {
 }
 
 enum ColorDetector {
-    static let workingLongSide: CGFloat = 1800
+    static let workingLongSide: CGFloat = 1600
 
     static func detect(source: PageSource, colors: [DetectionColor]) -> [CGRect] {
         guard !colors.isEmpty, let image = renderImage(for: source) else { return [] }
         return detect(in: image, colors: colors)
     }
 
-    static func detect(in image: CGImage, colors: [DetectionColor]) -> [CGRect] {
+    static func detect(in image: CGImage, colors requested: [DetectionColor]) -> [CGRect] {
+        let colors = Array(requested.prefix(8))
         let width = image.width
         let height = image.height
-        guard width > 8, height > 8, let pixels = rgbaPixels(of: image) else { return [] }
+        guard !colors.isEmpty, width > 8, height > 8, let pixels = rgbaPixels(of: image) else { return [] }
         let count = width * height
-        var masks = colors.map { _ in [UInt8](repeating: 0, count: count) }
+        let table = lookupTable(for: colors)
 
+        var classes = [UInt8](repeating: 0, count: count)
+        var present: UInt8 = 0
         pixels.withUnsafeBufferPointer { px in
-            for index in 0..<count {
-                let base = index * 4
-                let r = Float(px[base]) / 255
-                let g = Float(px[base + 1]) / 255
-                let b = Float(px[base + 2]) / 255
-                let maxC = max(r, max(g, b))
-                let minC = min(r, min(g, b))
-                let delta = maxC - minC
-                guard maxC > 0, delta / maxC >= 0.12 else { continue }
-                let saturation = delta / maxC
-                var hue: Float
-                if maxC == r {
-                    hue = 60 * ((g - b) / delta)
-                } else if maxC == g {
-                    hue = 60 * ((b - r) / delta + 2)
-                } else {
-                    hue = 60 * ((r - g) / delta + 4)
-                }
-                if hue < 0 { hue += 360 }
-                for colorIndex in 0..<colors.count
-                where colors[colorIndex].matches(hue: hue, saturation: saturation, value: maxC) {
-                    masks[colorIndex][index] = 1
+            table.withUnsafeBufferPointer { lut in
+                classes.withUnsafeMutableBufferPointer { out in
+                    var found: UInt8 = 0
+                    for index in 0..<count {
+                        let base = index &* 4
+                        let key = (Int(px[base] >> 3) << 10) | (Int(px[base &+ 1] >> 3) << 5) | Int(px[base &+ 2] >> 3)
+                        let value = lut[key]
+                        out[index] = value
+                        found |= value
+                    }
+                    present = found
                 }
             }
         }
 
         var boxes: [CGRect] = []
         for (colorIndex, color) in colors.enumerated() {
-            boxes.append(contentsOf: regions(in: masks[colorIndex], width: width, height: height, color: color))
+            let bit = UInt8(1) << UInt8(colorIndex)
+            guard present & bit != 0 else { continue }
+            var mask = [UInt8](repeating: 0, count: count)
+            classes.withUnsafeBufferPointer { source in
+                mask.withUnsafeMutableBufferPointer { target in
+                    for index in 0..<count where source[index] & bit != 0 {
+                        target[index] = 1
+                    }
+                }
+            }
+            removeLines(in: &mask, width: width, height: height)
+            boxes.append(contentsOf: regions(in: mask, width: width, height: height, color: color))
         }
+
         let imageWidth = CGFloat(width)
         let imageHeight = CGFloat(height)
         return mergeOverlapping(boxes)
@@ -127,6 +131,275 @@ enum ColorDetector {
                 )
             }
     }
+
+    // MARK: - Color classification
+
+    private static func lookupTable(for colors: [DetectionColor]) -> [UInt8] {
+        var table = [UInt8](repeating: 0, count: 32 * 32 * 32)
+        for red in 0..<32 {
+            for green in 0..<32 {
+                for blue in 0..<32 {
+                    let r = Float(red * 8 + 4) / 255
+                    let g = Float(green * 8 + 4) / 255
+                    let b = Float(blue * 8 + 4) / 255
+                    let maxC = max(r, max(g, b))
+                    let minC = min(r, min(g, b))
+                    let delta = maxC - minC
+                    guard maxC > 0, delta / maxC >= 0.12 else { continue }
+                    let saturation = delta / maxC
+                    var hue: Float
+                    if maxC == r {
+                        hue = 60 * ((g - b) / delta)
+                    } else if maxC == g {
+                        hue = 60 * ((b - r) / delta + 2)
+                    } else {
+                        hue = 60 * ((r - g) / delta + 4)
+                    }
+                    if hue < 0 { hue += 360 }
+                    var bits: UInt8 = 0
+                    for (index, color) in colors.enumerated()
+                    where color.matches(hue: hue, saturation: saturation, value: maxC) {
+                        bits |= UInt8(1) << UInt8(index)
+                    }
+                    table[(red << 10) | (green << 5) | blue] = bits
+                }
+            }
+        }
+        return table
+    }
+
+    // MARK: - Noise removal
+
+    /// Removes long, thin strokes such as ruled lines, margin lines and underlines.
+    private static func removeLines(in mask: inout [UInt8], width: Int, height: Int) {
+        let unit = Double(min(width, height))
+        let minLength = max(24, Int(unit * 0.12))
+        let maxThickness = max(2, Int(unit * 0.005))
+        let count = width * height
+        var horizontal = [UInt16](repeating: 0, count: count)
+        var vertical = [UInt16](repeating: 0, count: count)
+
+        mask.withUnsafeBufferPointer { m in
+            horizontal.withUnsafeMutableBufferPointer { h in
+                for y in 0..<height {
+                    let row = y * width
+                    var x = 0
+                    while x < width {
+                        if m[row + x] == 0 {
+                            x += 1
+                            continue
+                        }
+                        let start = x
+                        while x < width && m[row + x] != 0 { x += 1 }
+                        let length = UInt16(min(x - start, Int(UInt16.max)))
+                        for i in start..<x { h[row + i] = length }
+                    }
+                }
+            }
+            vertical.withUnsafeMutableBufferPointer { v in
+                for x in 0..<width {
+                    var y = 0
+                    while y < height {
+                        if m[y * width + x] == 0 {
+                            y += 1
+                            continue
+                        }
+                        let start = y
+                        while y < height && m[y * width + x] != 0 { y += 1 }
+                        let length = UInt16(min(y - start, Int(UInt16.max)))
+                        for i in start..<y { v[i * width + x] = length }
+                    }
+                }
+            }
+        }
+
+        horizontal.withUnsafeBufferPointer { h in
+            vertical.withUnsafeBufferPointer { v in
+                mask.withUnsafeMutableBufferPointer { m in
+                    for index in 0..<count where m[index] != 0 {
+                        let run = Int(h[index])
+                        let thickness = Int(v[index])
+                        if (run >= minLength && thickness <= maxThickness)
+                            || (thickness >= minLength && run <= maxThickness) {
+                            m[index] = 0
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: - Regions
+
+    private static func regions(in mask: [UInt8], width: Int, height: Int, color: DetectionColor) -> [CGRect] {
+        let unit = Double(min(width, height))
+        let radiusX = max(2, Int(unit * (color.isMarker ? 0.006 : 0.010)))
+        let radiusY = max(1, Int(unit * (color.isMarker ? 0.004 : 0.003)))
+        let minPixels = max(8, Int(unit * unit * (color.isMarker ? 0.00006 : 0.00001)))
+        let minSide = max(3, Int(unit * 0.006))
+        let lineThickness = max(2, Int(unit * 0.006))
+        let padding = max(1, Int(unit * 0.003))
+        let maxArea = Double(width * height) * 0.3
+        let count = mask.count
+
+        var labels = dilate(mask, width: width, height: height, radiusX: radiusX, radiusY: radiusY)
+        var stack: [Int] = []
+        stack.reserveCapacity(4096)
+        var boxes: [CGRect] = []
+
+        mask.withUnsafeBufferPointer { m in
+            labels.withUnsafeMutableBufferPointer { d in
+                for start in 0..<count where d[start] == 1 {
+                    d[start] = 2
+                    stack.append(start)
+                    var minX = Int.max
+                    var minY = Int.max
+                    var maxX = -1
+                    var maxY = -1
+                    var hits = 0
+
+                    while let index = stack.popLast() {
+                        let y = index / width
+                        let x = index - y * width
+                        if m[index] != 0 {
+                            hits += 1
+                            if x < minX { minX = x }
+                            if x > maxX { maxX = x }
+                            if y < minY { minY = y }
+                            if y > maxY { maxY = y }
+                        }
+                        if x > 0, d[index - 1] == 1 {
+                            d[index - 1] = 2
+                            stack.append(index - 1)
+                        }
+                        if x < width - 1, d[index + 1] == 1 {
+                            d[index + 1] = 2
+                            stack.append(index + 1)
+                        }
+                        if y > 0, d[index - width] == 1 {
+                            d[index - width] = 2
+                            stack.append(index - width)
+                        }
+                        if y < height - 1, d[index + width] == 1 {
+                            d[index + width] = 2
+                            stack.append(index + width)
+                        }
+                    }
+
+                    guard hits >= minPixels, maxX >= minX, maxY >= minY else { continue }
+                    let boxWidth = maxX - minX + 1
+                    let boxHeight = maxY - minY + 1
+                    guard boxWidth >= minSide, boxHeight >= minSide,
+                          Double(boxWidth * boxHeight) <= maxArea else { continue }
+
+                    let thin = min(boxWidth, boxHeight)
+                    let long = max(boxWidth, boxHeight)
+                    if thin <= lineThickness && long >= thin * 8 { continue }
+                    if color.isMarker && Double(hits) / Double(boxWidth * boxHeight) < 0.15 { continue }
+
+                    let rect = CGRect(
+                        x: minX - padding,
+                        y: minY - padding,
+                        width: boxWidth + padding * 2,
+                        height: boxHeight + padding * 2
+                    ).intersection(CGRect(x: 0, y: 0, width: width, height: height))
+                    if !rect.isNull, !rect.isEmpty {
+                        boxes.append(rect)
+                    }
+                }
+            }
+        }
+
+        let grouped = mergeLineNeighbors(boxes, gapFactor: color.isMarker ? 0.4 : 0.6)
+        return mergeOverlapping(grouped)
+    }
+
+    private static func dilate(_ mask: [UInt8], width: Int, height: Int, radiusX: Int, radiusY: Int) -> [UInt8] {
+        let count = mask.count
+        var horizontal = [UInt8](repeating: 0, count: count)
+        var result = [UInt8](repeating: 0, count: count)
+
+        mask.withUnsafeBufferPointer { m in
+            horizontal.withUnsafeMutableBufferPointer { h in
+                for y in 0..<height {
+                    let row = y * width
+                    var last = Int.min / 2
+                    for x in 0..<width {
+                        if m[row + x] != 0 { last = x }
+                        if x - last <= radiusX { h[row + x] = 1 }
+                    }
+                    var next = Int.max / 2
+                    for x in stride(from: width - 1, through: 0, by: -1) {
+                        if m[row + x] != 0 { next = x }
+                        if next - x <= radiusX { h[row + x] = 1 }
+                    }
+                }
+            }
+        }
+
+        horizontal.withUnsafeBufferPointer { h in
+            result.withUnsafeMutableBufferPointer { r in
+                for x in 0..<width {
+                    var last = Int.min / 2
+                    for y in 0..<height {
+                        let index = y * width + x
+                        if h[index] != 0 { last = y }
+                        if y - last <= radiusY { r[index] = 1 }
+                    }
+                    var next = Int.max / 2
+                    for y in stride(from: height - 1, through: 0, by: -1) {
+                        let index = y * width + x
+                        if h[index] != 0 { next = y }
+                        if next - y <= radiusY { r[index] = 1 }
+                    }
+                }
+            }
+        }
+        return result
+    }
+
+    // MARK: - Merging
+
+    private static func mergeLineNeighbors(_ input: [CGRect], gapFactor: CGFloat) -> [CGRect] {
+        mergeRepeatedly(input) { a, b in
+            let minHeight = min(a.height, b.height)
+            let maxHeight = max(a.height, b.height)
+            guard minHeight > 0, maxHeight <= minHeight * 2.2 else { return false }
+            let overlap = min(a.maxY, b.maxY) - max(a.minY, b.minY)
+            guard overlap >= minHeight * 0.6 else { return false }
+            let gap = max(a.minX, b.minX) - min(a.maxX, b.maxX)
+            return gap <= maxHeight * gapFactor
+        }
+    }
+
+    private static func mergeOverlapping(_ input: [CGRect]) -> [CGRect] {
+        mergeRepeatedly(input) { $0.intersects($1) }
+    }
+
+    private static func mergeRepeatedly(_ input: [CGRect], shouldMerge: (CGRect, CGRect) -> Bool) -> [CGRect] {
+        var rects = input
+        var changed = true
+        while changed {
+            changed = false
+            var i = 0
+            while i < rects.count {
+                var j = i + 1
+                while j < rects.count {
+                    if shouldMerge(rects[i], rects[j]) {
+                        rects[i] = rects[i].union(rects[j])
+                        rects.remove(at: j)
+                        changed = true
+                    } else {
+                        j += 1
+                    }
+                }
+                i += 1
+            }
+        }
+        return rects
+    }
+
+    // MARK: - Rendering
 
     private static func renderImage(for source: PageSource) -> CGImage? {
         switch source {
@@ -163,126 +436,5 @@ enum ColorDetector {
             return true
         }
         return didDraw ? data : nil
-    }
-
-    private static func regions(in mask: [UInt8], width: Int, height: Int, color: DetectionColor) -> [CGRect] {
-        let unit = Double(min(width, height))
-        let radiusX = max(2, Int(unit * (color.isMarker ? 0.006 : 0.010)))
-        let radiusY = max(1, Int(unit * (color.isMarker ? 0.004 : 0.003)))
-        let minPixels = max(8, Int(unit * unit * (color.isMarker ? 0.00006 : 0.00001)))
-        let minSide = max(3, Int(unit * 0.006))
-        let padding = max(1, Int(unit * 0.003))
-        let maxArea = Double(width * height) * 0.3
-
-        let dilated = dilate(mask, width: width, height: height, radiusX: radiusX, radiusY: radiusY)
-        var visited = [Bool](repeating: false, count: mask.count)
-        var stack: [Int] = []
-        var boxes: [CGRect] = []
-
-        for start in 0..<mask.count where dilated[start] != 0 && !visited[start] {
-            visited[start] = true
-            stack.append(start)
-            var minX = Int.max
-            var minY = Int.max
-            var maxX = -1
-            var maxY = -1
-            var hits = 0
-
-            while let index = stack.popLast() {
-                let x = index % width
-                let y = index / width
-                if mask[index] != 0 {
-                    hits += 1
-                    if x < minX { minX = x }
-                    if x > maxX { maxX = x }
-                    if y < minY { minY = y }
-                    if y > maxY { maxY = y }
-                }
-                if x > 0 {
-                    let next = index - 1
-                    if dilated[next] != 0 && !visited[next] { visited[next] = true; stack.append(next) }
-                }
-                if x < width - 1 {
-                    let next = index + 1
-                    if dilated[next] != 0 && !visited[next] { visited[next] = true; stack.append(next) }
-                }
-                if y > 0 {
-                    let next = index - width
-                    if dilated[next] != 0 && !visited[next] { visited[next] = true; stack.append(next) }
-                }
-                if y < height - 1 {
-                    let next = index + width
-                    if dilated[next] != 0 && !visited[next] { visited[next] = true; stack.append(next) }
-                }
-            }
-
-            guard hits >= minPixels, maxX >= minX, maxY >= minY else { continue }
-            let boxWidth = maxX - minX + 1
-            let boxHeight = maxY - minY + 1
-            guard boxWidth >= minSide, boxHeight >= minSide,
-                  Double(boxWidth * boxHeight) <= maxArea else { continue }
-
-            let rect = CGRect(
-                x: minX - padding,
-                y: minY - padding,
-                width: boxWidth + padding * 2,
-                height: boxHeight + padding * 2
-            ).intersection(CGRect(x: 0, y: 0, width: width, height: height))
-            if !rect.isNull, !rect.isEmpty {
-                boxes.append(rect)
-            }
-        }
-        return mergeOverlapping(boxes)
-    }
-
-    private static func dilate(_ mask: [UInt8], width: Int, height: Int, radiusX: Int, radiusY: Int) -> [UInt8] {
-        var horizontal = [UInt8](repeating: 0, count: mask.count)
-        for y in 0..<height {
-            let row = y * width
-            var last = Int.min / 2
-            for x in 0..<width {
-                if mask[row + x] != 0 { last = x }
-                if x - last <= radiusX { horizontal[row + x] = 1 }
-            }
-            var next = Int.max / 2
-            for x in stride(from: width - 1, through: 0, by: -1) {
-                if mask[row + x] != 0 { next = x }
-                if next - x <= radiusX { horizontal[row + x] = 1 }
-            }
-        }
-
-        var result = [UInt8](repeating: 0, count: mask.count)
-        for x in 0..<width {
-            var last = Int.min / 2
-            for y in 0..<height {
-                let index = y * width + x
-                if horizontal[index] != 0 { last = y }
-                if y - last <= radiusY { result[index] = 1 }
-            }
-            var next = Int.max / 2
-            for y in stride(from: height - 1, through: 0, by: -1) {
-                let index = y * width + x
-                if horizontal[index] != 0 { next = y }
-                if next - y <= radiusY { result[index] = 1 }
-            }
-        }
-        return result
-    }
-
-    private static func mergeOverlapping(_ input: [CGRect]) -> [CGRect] {
-        var rects = input
-        var didMerge = true
-        while didMerge {
-            didMerge = false
-            outer: for i in 0..<rects.count {
-                for j in (i + 1)..<rects.count where rects[i].intersects(rects[j]) {
-                    rects[i] = rects[i].union(rects[j])
-                    rects.remove(at: j)
-                    didMerge = true
-                    break outer
-                }
-            }
-        }
-        return rects
     }
 }

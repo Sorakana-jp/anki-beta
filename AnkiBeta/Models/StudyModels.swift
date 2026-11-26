@@ -87,6 +87,7 @@ final class DocumentPage {
     var relativePath: String
     var pdfPageIndex: Int
     var aspectRatio: Double
+    var originalRelativePath: String?
     var document: StudyDocument?
 
     @Relationship(deleteRule: .cascade, inverse: \StudyMask.page)
@@ -104,12 +105,13 @@ final class DocumentPage {
         }
     }
 
-    init(index: Int, kind: PageKind, relativePath: String, pdfPageIndex: Int, aspectRatio: Double) {
+    init(index: Int, kind: PageKind, relativePath: String, pdfPageIndex: Int, aspectRatio: Double, originalRelativePath: String? = nil) {
         self.index = index
         self.kindRaw = kind.rawValue
         self.relativePath = relativePath
         self.pdfPageIndex = pdfPageIndex
         self.aspectRatio = aspectRatio
+        self.originalRelativePath = originalRelativePath
     }
 }
 

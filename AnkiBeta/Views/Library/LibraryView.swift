@@ -86,6 +86,8 @@ struct FolderContentView: View {
     @State private var nameText = ""
     @State private var moveTarget: LibraryItem?
     @State private var deleteTarget: LibraryItem?
+    @State private var importRequest: ImportRequest?
+    @State private var pendingOpenDocument: StudyDocument?
 
     var body: some View {
         Group {
@@ -134,6 +136,28 @@ struct FolderContentView: View {
                         }
                     }
                     Divider()
+                    Menu {
+                        if ImportSource.isCameraAvailable {
+                            Button {
+                                importRequest = ImportRequest(source: .camera, mode: .image)
+                            } label: {
+                                Label("カメラでスキャン", systemImage: "doc.viewfinder")
+                            }
+                        }
+                        Button {
+                            importRequest = ImportRequest(source: .photos, mode: .image)
+                        } label: {
+                            Label("写真から", systemImage: "photo.on.rectangle")
+                        }
+                        Button {
+                            importRequest = ImportRequest(source: .files, mode: .material)
+                        } label: {
+                            Label("ファイルから（PDF・画像）", systemImage: "folder")
+                        }
+                    } label: {
+                        Label("取り込んで新規作成", systemImage: "square.and.arrow.down")
+                    }
+                    Divider()
                     Button {
                         showPrompt(.newFolder, text: "")
                     } label: {
@@ -166,6 +190,21 @@ struct FolderContentView: View {
                 move(item, to: destination)
             }
         }
+        .sheet(item: $importRequest, onDismiss: openPendingDocument) { request in
+            ImportSheet(
+                destination: .new(folder: folder),
+                initialSource: request.source,
+                initialMode: request.mode
+            ) { created in
+                pendingOpenDocument = created.count == 1 ? created.first : nil
+            }
+        }
+    }
+
+    private func openPendingDocument() {
+        guard let document = pendingOpenDocument else { return }
+        pendingOpenDocument = nil
+        path.append(.document(document))
     }
 
     // MARK: - Data

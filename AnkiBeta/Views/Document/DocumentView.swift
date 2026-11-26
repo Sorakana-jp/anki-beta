@@ -1,7 +1,5 @@
-import PhotosUI
 import SwiftData
 import SwiftUI
-import UniformTypeIdentifiers
 
 struct DocumentView: View {
     @Environment(\.modelContext) private var modelContext
@@ -10,12 +8,10 @@ struct DocumentView: View {
     @State private var isEditingMasks = false
     @State private var selectedMaskID: UUID?
     @State private var resetZoomToken = 0
-    @State private var isShowingPhotoPicker = false
-    @State private var isShowingFileImporter = false
     @State private var isShowingDetection = false
-    @State private var photoItems: [PhotosPickerItem] = []
-    @State private var isImporting = false
-    @State private var importMessage: String?
+    @State private var importRequest: ImportRequest?
+    @State private var history = MaskHistory()
+    @State private var detectionBaseline: [UUID: MaskState]?
 
     var body: some View {
         Group {
@@ -51,36 +47,15 @@ struct DocumentView: View {
         .navigationTitle(document.name)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar { toolbarContent }
-        .photosPicker(
-            isPresented: $isShowingPhotoPicker,
-            selection: $photoItems,
-            maxSelectionCount: nil,
-            selectionBehavior: .ordered,
-            matching: .images
-        )
-        .fileImporter(
-            isPresented: $isShowingFileImporter,
-            allowedContentTypes: allowedFileTypes,
-            allowsMultipleSelection: true,
-            onCompletion: importFiles
-        )
-        .onChange(of: photoItems) { _, items in
-            importPhotos(items)
-        }
-        .sheet(isPresented: $isShowingDetection) {
+        .sheet(isPresented: $isShowingDetection, onDismiss: finishDetection) {
             DetectionSheet(document: document)
         }
-        .overlay {
-            if isImporting {
-                ProgressView("取り込み中…")
-                    .padding(24)
-                    .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
-            }
-        }
-        .alert("取り込み", isPresented: isShowingImportMessage) {
-            Button("OK", role: .cancel) {}
-        } message: {
-            Text(importMessage ?? "")
+        .sheet(item: $importRequest) { request in
+            ImportSheet(
+                destination: .existing(document),
+                initialSource: request.source,
+                initialMode: document.mode
+            ) { _ in }
         }
         .onAppear {
             document.lastOpenedAt = .now
@@ -102,12 +77,16 @@ struct DocumentView: View {
             Label("ページがありません", systemImage: document.mode.systemImage)
         } description: {
             Text(document.mode == .image
-                 ? "ノートやプリントの写真を追加してください。"
+                 ? "ノートやプリントをスキャンするか、写真を追加してください。"
                  : "PDFや画像を追加してください。")
         } actions: {
-            Button("写真から追加") { isShowingPhotoPicker = true }
-                .buttonStyle(.borderedProminent)
-            Button("ファイルから追加") { isShowingFileImporter = true }
+            if ImportSource.isCameraAvailable {
+                Button("カメラでスキャン") { startImport(.camera) }
+                    .buttonStyle(.borderedProminent)
+            }
+            Button("写真から追加") { startImport(.photos) }
+                .buttonStyle(.bordered)
+            Button("ファイルから追加") { startImport(.files) }
                 .buttonStyle(.bordered)
         }
     }
@@ -115,21 +94,45 @@ struct DocumentView: View {
     @ToolbarContentBuilder
     private var toolbarContent: some ToolbarContent {
         ToolbarItemGroup(placement: .topBarTrailing) {
-            Menu {
+            if isEditingMasks {
                 Button {
-                    isShowingPhotoPicker = true
+                    undo()
                 } label: {
-                    Label("写真から追加", systemImage: "photo.on.rectangle")
+                    Label("元に戻す", systemImage: "arrow.uturn.backward")
                 }
+                .disabled(!history.canUndo)
+                .keyboardShortcut("z", modifiers: .command)
+
                 Button {
-                    isShowingFileImporter = true
+                    redo()
                 } label: {
-                    Label("ファイルから追加", systemImage: "folder")
+                    Label("やり直す", systemImage: "arrow.uturn.forward")
                 }
-            } label: {
-                Image(systemName: "plus")
+                .disabled(!history.canRedo)
+                .keyboardShortcut("z", modifiers: [.command, .shift])
+            } else {
+                Menu {
+                    if ImportSource.isCameraAvailable {
+                        Button {
+                            startImport(.camera)
+                        } label: {
+                            Label("カメラでスキャン", systemImage: "doc.viewfinder")
+                        }
+                    }
+                    Button {
+                        startImport(.photos)
+                    } label: {
+                        Label("写真から追加", systemImage: "photo.on.rectangle")
+                    }
+                    Button {
+                        startImport(.files)
+                    } label: {
+                        Label("ファイルから追加", systemImage: "folder")
+                    }
+                } label: {
+                    Image(systemName: "plus")
+                }
             }
-            .disabled(isEditingMasks || isImporting)
 
             if !document.pages.isEmpty {
                 Button(isEditingMasks ? "完了" : "編集") {
@@ -142,8 +145,7 @@ struct DocumentView: View {
             if !document.pages.isEmpty {
                 if isEditingMasks {
                     Button {
-                        selectedMaskID = nil
-                        isShowingDetection = true
+                        openDetection()
                     } label: {
                         Label("自動検出", systemImage: "wand.and.stars")
                     }
@@ -224,19 +226,6 @@ struct DocumentView: View {
         return document.maskColorHex
     }
 
-    private var allowedFileTypes: [UTType] {
-        document.mode == .image ? [.image] : [.pdf, .image]
-    }
-
-    private var isShowingImportMessage: Binding<Bool> {
-        Binding(
-            get: { importMessage != nil },
-            set: { isPresented in
-                if !isPresented { importMessage = nil }
-            }
-        )
-    }
-
     // MARK: - Mask actions
 
     private func findMask(id: UUID) -> StudyMask? {
@@ -248,6 +237,13 @@ struct DocumentView: View {
         return nil
     }
 
+    private func performEdit(_ edit: () -> Void) {
+        let before = MaskStateStore.snapshot(of: document)
+        edit()
+        history.record(MaskChange(from: before, to: MaskStateStore.snapshot(of: document)))
+        saveChanges()
+    }
+
     private func toggleMask(_ id: UUID) {
         guard let target = findMask(id: id) else { return }
         target.isCovered.toggle()
@@ -256,40 +252,44 @@ struct DocumentView: View {
 
     private func addMask(pageID: UUID, rect: CGRect) {
         guard let page = document.pages.first(where: { $0.uuid == pageID }) else { return }
-        let mask = StudyMask(normalizedRect: rect, colorHex: document.maskColorHex)
-        modelContext.insert(mask)
-        page.masks.append(mask)
-        selectedMaskID = mask.uuid
-        saveChanges()
+        performEdit {
+            let mask = StudyMask(normalizedRect: rect, colorHex: document.maskColorHex)
+            modelContext.insert(mask)
+            page.masks.append(mask)
+            selectedMaskID = mask.uuid
+        }
     }
 
     private func updateMask(_ id: UUID, rect: CGRect) {
         guard let target = findMask(id: id) else { return }
-        target.setNormalizedRect(rect)
-        target.isAuto = false
-        saveChanges()
+        performEdit {
+            target.setNormalizedRect(rect)
+            target.isAuto = false
+        }
     }
 
     private func deleteSelectedMask() {
         guard let id = selectedMaskID, let target = findMask(id: id) else { return }
-        target.page?.masks.removeAll { $0.uuid == id }
-        modelContext.delete(target)
-        selectedMaskID = nil
-        saveChanges()
+        performEdit {
+            target.page?.masks.removeAll { $0.uuid == id }
+            modelContext.delete(target)
+            selectedMaskID = nil
+        }
     }
 
     private func applyColor(_ hex: String) {
-        if let id = selectedMaskID, let target = findMask(id: id) {
-            target.colorHex = hex
-        } else {
-            document.maskColorHex = hex
-            for page in document.pages {
-                for mask in page.masks {
-                    mask.colorHex = hex
+        performEdit {
+            if let id = selectedMaskID, let target = findMask(id: id) {
+                target.colorHex = hex
+            } else {
+                document.maskColorHex = hex
+                for page in document.pages {
+                    for mask in page.masks {
+                        mask.colorHex = hex
+                    }
                 }
             }
         }
-        saveChanges()
     }
 
     private func setAllMasks(covered: Bool) {
@@ -300,6 +300,41 @@ struct DocumentView: View {
         }
         saveChanges()
     }
+
+    // MARK: - Undo / redo
+
+    private func undo() {
+        guard let change = history.takeUndo() else { return }
+        MaskStateStore.restore(change.before, ids: change.ids, in: document, context: modelContext)
+        finishHistoryStep()
+    }
+
+    private func redo() {
+        guard let change = history.takeRedo() else { return }
+        MaskStateStore.restore(change.after, ids: change.ids, in: document, context: modelContext)
+        finishHistoryStep()
+    }
+
+    private func finishHistoryStep() {
+        if let id = selectedMaskID, findMask(id: id) == nil {
+            selectedMaskID = nil
+        }
+        saveChanges()
+    }
+
+    private func openDetection() {
+        selectedMaskID = nil
+        detectionBaseline = MaskStateStore.snapshot(of: document)
+        isShowingDetection = true
+    }
+
+    private func finishDetection() {
+        guard let before = detectionBaseline else { return }
+        detectionBaseline = nil
+        history.record(MaskChange(from: before, to: MaskStateStore.snapshot(of: document)))
+    }
+
+    // MARK: - Persistence
 
     private func saveViewport(_ viewport: CanvasViewport) {
         document.lastZoomScale = Double(viewport.zoomScale)
@@ -315,87 +350,7 @@ struct DocumentView: View {
 
     // MARK: - Import
 
-    private func importPhotos(_ items: [PhotosPickerItem]) {
-        guard !items.isEmpty else { return }
-        photoItems = []
-        let documentID = document.uuid
-        isImporting = true
-
-        Task {
-            var imported: [ImportedPage] = []
-            var failureCount = 0
-            for item in items {
-                do {
-                    guard let data = try await item.loadTransferable(type: Data.self) else {
-                        failureCount += 1
-                        continue
-                    }
-                    let page = try await Task.detached(priority: .userInitiated) {
-                        try ImportProcessor.processImageData(data, documentID: documentID)
-                    }.value
-                    imported.append(page)
-                } catch {
-                    failureCount += 1
-                }
-            }
-            finishImport(imported, failureCount: failureCount, lastError: nil)
-        }
-    }
-
-    private func importFiles(_ result: Result<[URL], Error>) {
-        let urls: [URL]
-        switch result {
-        case .success(let selected):
-            urls = selected
-        case .failure(let error):
-            importMessage = error.localizedDescription
-            return
-        }
-        guard !urls.isEmpty else { return }
-        let documentID = document.uuid
-        isImporting = true
-
-        Task {
-            var imported: [ImportedPage] = []
-            var failureCount = 0
-            var lastError: Error?
-            for url in urls {
-                do {
-                    let pages = try await Task.detached(priority: .userInitiated) {
-                        try ImportProcessor.processFile(at: url, documentID: documentID)
-                    }.value
-                    imported.append(contentsOf: pages)
-                } catch {
-                    failureCount += 1
-                    lastError = error
-                }
-            }
-            finishImport(imported, failureCount: failureCount, lastError: lastError)
-        }
-    }
-
-    private func finishImport(_ imported: [ImportedPage], failureCount: Int, lastError: Error?) {
-        var nextIndex = (document.pages.map(\.index).max() ?? -1) + 1
-        for item in imported {
-            let page = DocumentPage(
-                index: nextIndex,
-                kind: item.kind,
-                relativePath: item.relativePath,
-                pdfPageIndex: item.pdfPageIndex,
-                aspectRatio: item.aspectRatio
-            )
-            modelContext.insert(page)
-            document.pages.append(page)
-            nextIndex += 1
-        }
-        if !imported.isEmpty {
-            saveChanges()
-        }
-        isImporting = false
-
-        if failureCount > 0 {
-            let detail = lastError?.localizedDescription ?? "読み込めない項目がありました。"
-            importMessage = "\(failureCount)件を取り込めませんでした。\n\(detail)"
-        }
+    private func startImport(_ source: ImportSource) {
+        importRequest = ImportRequest(source: source, mode: document.mode)
     }
 }

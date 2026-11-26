@@ -37,9 +37,21 @@ final class PageImageLoader {
     private var pdfDocuments: [URL: CGPDFDocument] = [:]
 
     private init() {
-        cache.totalCostLimit = 192 * 1024 * 1024
+        let megabyte: UInt64 = 1024 * 1024
+        let budget: UInt64 = ProcessInfo.processInfo.physicalMemory / 20
+        let lower: UInt64 = 96 * megabyte
+        let upper: UInt64 = 320 * megabyte
+        let limit: UInt64 = Swift.min(Swift.max(budget, lower), upper)
+        cache.totalCostLimit = Int(limit)
         queue.maxConcurrentOperationCount = 1
         queue.qualityOfService = .userInitiated
+        NotificationCenter.default.addObserver(
+            forName: UIApplication.didReceiveMemoryWarningNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.cache.removeAllObjects()
+        }
     }
 
     @discardableResult
