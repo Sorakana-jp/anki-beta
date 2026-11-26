@@ -87,7 +87,7 @@ enum ImportProcessor {
         return try stageImage(from: source, sessionID: sessionID)
     }
 
-    static func stageFile(at url: URL, sessionID: UUID) throws -> StagedContent {
+    static func stageFile(at url: URL, sessionID: UUID, rasterizePDF: Bool) throws -> [StagedContent] {
         let isAccessing = url.startAccessingSecurityScopedResource()
         defer {
             if isAccessing { url.stopAccessingSecurityScopedResource() }
@@ -98,14 +98,16 @@ enum ImportProcessor {
         guard let contentType else { throw ImportError.unsupportedFile }
 
         if contentType.conforms(to: .pdf) {
-            return try stagePDF(at: url, sessionID: sessionID)
+            return try rasterizePDF
+                ? stagePDFAsImages(at: url, sessionID: sessionID)
+                : [stagePDF(at: url, sessionID: sessionID)]
         }
         if contentType.conforms(to: .image) {
             let options = [kCGImageSourceShouldCache: false] as CFDictionary
             guard let source = CGImageSourceCreateWithURL(url as CFURL, options) else {
                 throw ImportError.unreadableImage
             }
-            return try stageImage(from: source, sessionID: sessionID)
+            return [try stageImage(from: source, sessionID: sessionID)]
         }
         throw ImportError.unsupportedFile
     }
@@ -168,6 +170,30 @@ enum ImportProcessor {
     }
 
     // MARK: - Commit
+
+    private static func stagePDFAsImages(at url: URL, sessionID: UUID) throws -> [StagedContent] {
+        guard let pdf = CGPDFDocument(url as CFURL) else { throw ImportError.unreadablePDF }
+        if pdf.isEncrypted && !pdf.isUnlocked && !pdf.unlockWithPassword("") {
+            throw ImportError.lockedPDF
+        }
+        guard pdf.numberOfPages > 0 else { throw ImportError.unreadablePDF }
+
+        var result: [StagedContent] = []
+        for pageNumber in 1...pdf.numberOfPages {
+            try autoreleasepool {
+                guard let page = pdf.page(at: pageNumber) else { return }
+                let size = PDFPageGeometry.displaySize(of: page)
+                guard size.width > 0, size.height > 0 else { return }
+                let pixelWidth = (2400 * min(1, size.width / size.height)).rounded()
+                guard let image = PageImageLoader.renderPDFPage(page, pixelWidth: pixelWidth)?.cgImage else { return }
+                let destination = newStagingFile(sessionID: sessionID, fileExtension: "jpg")
+                try writeJPEG(image, to: destination)
+                result.append(.image(destination, aspectRatio: Double(image.height) / Double(image.width)))
+            }
+        }
+        if result.isEmpty { throw ImportError.unreadablePDF }
+        return result
+    }
 
     static func commit(_ content: StagedContent, adjustment: ImageAdjustment?, documentID: UUID) throws -> [ImportedPage] {
         switch content {

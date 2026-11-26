@@ -12,6 +12,8 @@ struct DocumentView: View {
     @State private var importRequest: ImportRequest?
     @State private var history = MaskHistory()
     @State private var detectionBaseline: [UUID: MaskState]?
+    @State private var isRenaming = false
+    @State private var renameText = ""
 
     var body: some View {
         Group {
@@ -47,6 +49,13 @@ struct DocumentView: View {
         .navigationTitle(document.name)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar { toolbarContent }
+        .alert("名前を変更", isPresented: $isRenaming) {
+            TextField("ファイル名", text: $renameText)
+            Button("OK") { commitRename() }
+            Button("キャンセル", role: .cancel) {}
+        } message: {
+            Text("「\(document.name)」の新しい名前")
+        }
         .sheet(isPresented: $isShowingDetection, onDismiss: finishDetection) {
             DetectionSheet(document: document)
         }
@@ -80,8 +89,8 @@ struct DocumentView: View {
                  ? "ノートやプリントをスキャンするか、写真を追加してください。"
                  : "PDFや画像を追加してください。")
         } actions: {
-            if ImportSource.isCameraAvailable {
-                Button("カメラでスキャン") { startImport(.camera) }
+            if allowsCamera {
+                Button("カメラで撮影") { startImport(.camera) }
                     .buttonStyle(.borderedProminent)
             }
             Button("写真から追加") { startImport(.photos) }
@@ -93,6 +102,18 @@ struct DocumentView: View {
 
     @ToolbarContentBuilder
     private var toolbarContent: some ToolbarContent {
+        ToolbarItem(placement: .principal) {
+            Button {
+                renameText = document.name
+                isRenaming = true
+            } label: {
+                Text(document.name)
+                    .font(.headline)
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+            }
+            .accessibilityHint("タップして名前を変更")
+        }
         ToolbarItemGroup(placement: .topBarTrailing) {
             if isEditingMasks {
                 Button {
@@ -112,11 +133,11 @@ struct DocumentView: View {
                 .keyboardShortcut("z", modifiers: [.command, .shift])
             } else {
                 Menu {
-                    if ImportSource.isCameraAvailable {
+                    if allowsCamera {
                         Button {
                             startImport(.camera)
                         } label: {
-                            Label("カメラでスキャン", systemImage: "doc.viewfinder")
+                            Label("カメラで撮影", systemImage: "camera")
                         }
                     }
                     Button {
@@ -350,7 +371,18 @@ struct DocumentView: View {
 
     // MARK: - Import
 
+    private var allowsCamera: Bool {
+        document.mode == .image && ImportSource.isCameraAvailable
+    }
+
     private func startImport(_ source: ImportSource) {
         importRequest = ImportRequest(source: source, mode: document.mode)
+    }
+
+    private func commitRename() {
+        let trimmed = renameText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed != document.name else { return }
+        document.name = trimmed
+        saveChanges()
     }
 }

@@ -7,8 +7,8 @@ enum DocumentMode: String, Codable, CaseIterable {
 
     var title: String {
         switch self {
-        case .image: "画像モード"
-        case .material: "資料モード"
+        case .image: "スキャンモード"
+        case .material: "取り込みモード"
         }
     }
 

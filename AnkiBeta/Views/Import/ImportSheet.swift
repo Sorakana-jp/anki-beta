@@ -1,8 +1,9 @@
+import ImageIO
 import PhotosUI
 import SwiftData
 import SwiftUI
+import UIKit
 import UniformTypeIdentifiers
-import VisionKit
 
 enum ImportSource: Hashable {
     case camera
@@ -10,7 +11,7 @@ enum ImportSource: Hashable {
     case files
 
     static var isCameraAvailable: Bool {
-        VNDocumentCameraViewController.isSupported
+        UIImagePickerController.isSourceTypeAvailable(.camera)
     }
 }
 
@@ -23,6 +24,51 @@ struct ImportRequest: Identifiable {
 enum ImportDestination {
     case existing(StudyDocument)
     case new(folder: Folder?)
+}
+
+enum ImportNaming {
+    static func captureName(for date: Date) -> String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.calendar = Calendar(identifier: .gregorian)
+        formatter.dateFormat = "yyyy-MMdd HH:mm"
+        return formatter.string(from: date)
+    }
+
+    static func fileName(for url: URL) -> String {
+        let stem = url.deletingPathExtension().lastPathComponent.trimmingCharacters(in: .whitespacesAndNewlines)
+        return stem.isEmpty ? "無題" : stem
+    }
+
+    static func photoName(fileName: String?, source: CGImageSource?) -> String {
+        if let fileName {
+            let stem = (fileName as NSString).deletingPathExtension.trimmingCharacters(in: .whitespacesAndNewlines)
+            if isMeaningful(stem) { return stem }
+        }
+        let date = source.flatMap { captureDate(from: $0) } ?? .now
+        return captureName(for: date)
+    }
+
+    private static func isMeaningful(_ stem: String) -> Bool {
+        guard !stem.isEmpty, UUID(uuidString: stem) == nil else { return false }
+        let generic: Set<String> = ["image", "photo", "picture", "file", "fullsizerender", "public.jpeg", "public.heic"]
+        return !generic.contains(stem.lowercased())
+    }
+
+    private static func captureDate(from source: CGImageSource) -> Date? {
+        guard let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any] else { return nil }
+        let exif = properties[kCGImagePropertyExifDictionary] as? [CFString: Any]
+        let tiff = properties[kCGImagePropertyTIFFDictionary] as? [CFString: Any]
+        let raw = (exif?[kCGImagePropertyExifDateTimeOriginal] as? String)
+            ?? (exif?[kCGImagePropertyExifDateTimeDigitized] as? String)
+            ?? (tiff?[kCGImagePropertyTIFFDateTime] as? String)
+        guard let raw else { return nil }
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.calendar = Calendar(identifier: .gregorian)
+        formatter.dateFormat = "yyyy:MM:dd HH:mm:ss"
+        return formatter.date(from: raw)
+    }
 }
 
 enum ImportThumbnailer {
@@ -50,9 +96,11 @@ enum ImportThumbnailer {
 }
 
 enum DocumentPageWriter {
-    static func append(_ pages: [ImportedPage], to document: StudyDocument, context: ModelContext) {
-        guard !pages.isEmpty else { return }
+    @discardableResult
+    static func append(_ pages: [ImportedPage], to document: StudyDocument, context: ModelContext) -> [DocumentPage] {
+        guard !pages.isEmpty else { return [] }
         var nextIndex = (document.pages.map(\.index).max() ?? -1) + 1
+        var created: [DocumentPage] = []
         for item in pages {
             let page = DocumentPage(
                 index: nextIndex,
@@ -64,9 +112,27 @@ enum DocumentPageWriter {
             )
             context.insert(page)
             document.pages.append(page)
+            created.append(page)
             nextIndex += 1
         }
         document.updatedAt = .now
+        return created
+    }
+}
+
+private struct PickedPhotoFile: Transferable {
+    let url: URL
+
+    static var transferRepresentation: some TransferRepresentation {
+        FileRepresentation(importedContentType: .image) { received in
+            let directory = FileManager.default.temporaryDirectory
+                .appending(path: "PickedPhotos", directoryHint: .isDirectory)
+                .appending(path: UUID().uuidString, directoryHint: .isDirectory)
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            let destination = directory.appending(path: received.file.lastPathComponent, directoryHint: .notDirectory)
+            try FileManager.default.copyItem(at: received.file, to: destination)
+            return PickedPhotoFile(url: destination)
+        }
     }
 }
 
@@ -75,26 +141,36 @@ private enum CombineStyle: Hashable {
     case separate
 }
 
+private struct StagedPiece: Sendable {
+    let content: StagedContent
+    let name: String
+    var groupID = UUID()
+    var pageLabel: String?
+    var allowsAutoTrim = true
+}
+
 private struct StagedItem: Identifiable {
     let id = UUID()
     var content: StagedContent
     var adjustment = ImageAdjustment()
     var name: String
+    var groupID: UUID
+    var pageLabel: String?
     var thumbnail: UIImage?
-    var isScan: Bool
     var wasAutoCorrected = false
 }
 
-private struct EditorTarget: Identifiable {
-    let id: UUID
-    let url: URL
-    let adjustment: ImageAdjustment
+private struct ReviewSession: Identifiable {
+    let id = UUID()
+    let entries: [ScanReviewEntry]
+    let initialID: UUID?
 }
 
 private struct ImportJob: Sendable {
     let content: StagedContent
     let adjustment: ImageAdjustment?
     let name: String
+    let groupID: UUID
 }
 
 struct ImportSheet: View {
@@ -109,14 +185,13 @@ struct ImportSheet: View {
     @State private var items: [StagedItem] = []
     @State private var sessionID = UUID()
     @State private var combineStyle = CombineStyle.combine
-    @State private var combinedName = ""
     @State private var isShowingPhotoPicker = false
     @State private var isShowingFileImporter = false
-    @State private var isShowingScanner = false
+    @State private var isShowingCamera = false
     @State private var photoItems: [PhotosPickerItem] = []
     @State private var pendingLoads = 0
-    @State private var isCommitting = false
-    @State private var editorTarget: EditorTarget?
+    @State private var commitStatus: String?
+    @State private var reviewSession: ReviewSession?
     @State private var alertMessage: String?
     @State private var finishedDocuments: [StudyDocument]?
     @State private var didOpenInitialSource = false
@@ -149,17 +224,18 @@ struct ImportSheet: View {
                             }
                         }
                         .pickerStyle(.segmented)
+                        .disabled(!items.isEmpty || isBusy)
                     } footer: {
                         Text(modeFooter)
                     }
                 }
 
                 Section("追加") {
-                    if ImportSource.isCameraAvailable {
+                    if allowsCamera {
                         Button {
-                            isShowingScanner = true
+                            isShowingCamera = true
                         } label: {
-                            Label("カメラでスキャン", systemImage: "doc.viewfinder")
+                            Label("カメラで撮影", systemImage: "camera")
                         }
                     }
                     Button {
@@ -170,15 +246,15 @@ struct ImportSheet: View {
                     Button {
                         isShowingFileImporter = true
                     } label: {
-                        Label(allowsPDF ? "ファイルから選ぶ（PDF・画像）" : "ファイルから選ぶ（画像）", systemImage: "folder")
+                        Label("ファイルから選ぶ", systemImage: "folder")
                     }
                 }
                 .disabled(isBusy)
 
                 if !items.isEmpty || pendingLoads > 0 {
                     Section {
-                        ForEach($items) { $item in
-                            row($item)
+                        ForEach(items) { item in
+                            row(item)
                         }
                         .onMove { source, offset in
                             items.move(fromOffsets: source, toOffset: offset)
@@ -188,18 +264,18 @@ struct ImportSheet: View {
                         if pendingLoads > 0 {
                             HStack(spacing: 8) {
                                 ProgressView()
-                                Text("読み込み中…（残り\(pendingLoads)件）")
+                                Text(mode == .image ? "読み込み・補正中…（残り\(pendingLoads)件）" : "読み込み中…（残り\(pendingLoads)件）")
                                     .foregroundStyle(.secondary)
                             }
                         }
                     } header: {
-                        Text("取り込む項目（\(items.count)件・\(totalPages)ページ）")
+                        Text("取り込む項目（\(groupCount)件・\(totalPages)ページ）")
                     } footer: {
                         Text(itemsFooter)
                     }
                 }
 
-                if isNewDocument && items.count > 1 {
+                if isNewDocument && groupCount > 1 {
                     Section {
                         Picker("まとめ方", selection: $combineStyle) {
                             Text("1つのファイルに結合").tag(CombineStyle.combine)
@@ -207,19 +283,12 @@ struct ImportSheet: View {
                         }
                         .pickerStyle(.inline)
                         .labelsHidden()
-                        if combineStyle == .combine {
-                            TextField("ファイル名", text: $combinedName, prompt: Text(defaultCombinedName))
-                        }
                     } header: {
                         Text("まとめ方")
                     } footer: {
                         Text(combineStyle == .combine
-                             ? "選んだ順番で1つのファイルになります。"
-                             : "項目ごとにファイルを作成します。名前は各項目で変更できます。")
-                    }
-                } else if isNewDocument && items.count == 1 {
-                    Section("ファイル名") {
-                        TextField("ファイル名", text: $combinedName, prompt: Text(defaultCombinedName))
+                             ? "選んだ順番で1つのファイル「\(defaultCombinedName)」になります。"
+                             : "項目ごとにファイルを作成します。名前は元のファイル名になります。")
                     }
                 }
             }
@@ -245,8 +314,8 @@ struct ImportSheet: View {
                 }
             }
             .overlay {
-                if isCommitting {
-                    ProgressView("保存中…")
+                if let commitStatus {
+                    ProgressView(commitStatus)
                         .padding(24)
                         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
                 }
@@ -262,46 +331,25 @@ struct ImportSheet: View {
         )
         .fileImporter(
             isPresented: $isShowingFileImporter,
-            allowedContentTypes: allowsPDF ? [.pdf, .image] : [.image],
+            allowedContentTypes: [.pdf, .image],
             allowsMultipleSelection: true,
             onCompletion: stageFiles
         )
         .onChange(of: photoItems) { _, selection in
             stagePhotos(selection)
         }
-        .onChange(of: hasPDF) { _, containsPDF in
-            if containsPDF && mode == .image && isNewDocument {
-                mode = .material
-            }
-        }
-        .onChange(of: mode) { _, newMode in
-            if newMode == .image && hasPDF {
-                mode = .material
-                alertMessage = "PDFを含むため画像モードにはできません。"
-                return
-            }
-            if newMode == .image {
-                autoCorrectUnadjusted()
-            }
-            refreshAllThumbnails()
-        }
-        .fullScreenCover(isPresented: $isShowingScanner) {
-            DocumentScannerView(
-                onFinish: { scan in
-                    isShowingScanner = false
-                    stageScan(scan)
+        .fullScreenCover(isPresented: $isShowingCamera) {
+            CameraCaptureView(
+                onFinish: { shots in
+                    isShowingCamera = false
+                    stageShots(shots)
                 },
-                onCancel: { isShowingScanner = false },
-                onError: { error in
-                    isShowingScanner = false
-                    alertMessage = error.localizedDescription
-                }
+                onCancel: { isShowingCamera = false }
             )
-            .ignoresSafeArea()
         }
-        .sheet(item: $editorTarget) { target in
-            ScanEditorView(sourceURL: target.url, initialAdjustment: target.adjustment, autoDetect: false) { adjustment in
-                updateAdjustment(target.id, adjustment)
+        .sheet(item: $reviewSession) { session in
+            ScanReviewView(entries: session.entries, initialID: session.initialID) { adjustments in
+                applyReview(adjustments)
             }
         }
         .alert("取り込み", isPresented: isShowingAlert) {
@@ -320,7 +368,7 @@ struct ImportSheet: View {
             try? await Task.sleep(for: .milliseconds(350))
             switch source {
             case .camera:
-                if ImportSource.isCameraAvailable { isShowingScanner = true }
+                if allowsCamera { isShowingCamera = true }
             case .photos:
                 isShowingPhotoPicker = true
             case .files:
@@ -331,9 +379,7 @@ struct ImportSheet: View {
 
     // MARK: - Rows
 
-    @ViewBuilder
-    private func row(_ item: Binding<StagedItem>) -> some View {
-        let value = item.wrappedValue
+    private func row(_ value: StagedItem) -> some View {
         HStack(spacing: 12) {
             ZStack {
                 Color(uiColor: .secondarySystemBackground)
@@ -350,14 +396,10 @@ struct ImportSheet: View {
             .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color(uiColor: .separator), lineWidth: 0.5))
 
             VStack(alignment: .leading, spacing: 4) {
-                if showsNameFields {
-                    TextField("ファイル名", text: item.name)
-                } else {
-                    Text(value.name)
-                        .lineLimit(1)
-                }
+                Text(value.name)
+                    .lineLimit(1)
                 HStack(spacing: 6) {
-                    Text(value.content.isImage ? (value.isScan ? "スキャン" : "画像") : "PDF・\(value.content.pageCount)ページ")
+                    Text(kindLabel(value))
                     if mode == .image && value.content.isImage && !value.adjustment.isIdentity {
                         Text(value.wasAutoCorrected ? "自動補正" : "補正済み")
                             .padding(.horizontal, 6)
@@ -373,11 +415,18 @@ struct ImportSheet: View {
             Spacer(minLength: 0)
 
             if mode == .image && value.content.isImage {
-                Button("補正") { openEditor(value) }
+                Button("補正") { openReview(startingAt: value.id) }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
                     .disabled(isBusy)
             }
+        }
+    }
+
+    private func kindLabel(_ item: StagedItem) -> String {
+        switch item.content {
+        case .image: item.pageLabel ?? "画像"
+        case .pdf(_, let pages): "PDF・\(pages.count)ページ"
         }
     }
 
@@ -388,12 +437,12 @@ struct ImportSheet: View {
         return false
     }
 
-    private var allowsPDF: Bool {
-        isNewDocument || mode == .material
+    private var allowsCamera: Bool {
+        mode == .image && ImportSource.isCameraAvailable
     }
 
-    private var hasPDF: Bool {
-        items.contains { !$0.content.isImage }
+    private var isCommitting: Bool {
+        commitStatus != nil
     }
 
     private var isBusy: Bool {
@@ -404,38 +453,33 @@ struct ImportSheet: View {
         items.reduce(0) { $0 + $1.content.pageCount }
     }
 
-    private var showsNameFields: Bool {
-        isNewDocument && items.count > 1 && combineStyle == .separate
+    private var groupCount: Int {
+        Set(items.map(\.groupID)).count
     }
 
     private var defaultCombinedName: String {
         items.first?.name ?? "新規ファイル"
     }
 
-    private var resolvedCombinedName: String {
-        let trimmed = combinedName.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.isEmpty ? defaultCombinedName : trimmed
-    }
-
     private var navigationTitle: String {
         switch destination {
         case .existing(let document): "「\(document.name)」に追加"
-        case .new: "取り込み"
+        case .new: mode.title
         }
     }
 
     private var confirmTitle: String {
         if !isNewDocument { return "追加" }
-        if items.count > 1 && combineStyle == .separate { return "\(items.count)件作成" }
+        if groupCount > 1 && combineStyle == .separate { return "\(groupCount)件作成" }
         return "作成"
     }
 
     private var modeFooter: String {
         switch mode {
         case .image:
-            "紙の輪郭を自動検出して台形補正します。元の画像も保存されます。"
+            "取り込んだ画像を自動でトリミング・読みやすく補正し、補正画面で確認できます。PDFは画像として取り込みます。"
         case .material:
-            "PDFと画像を混在できます。スキャン補正は行いません。"
+            "画像やPDFを補正せず、そのまま取り込みます。"
         }
     }
 
@@ -443,7 +487,7 @@ struct ImportSheet: View {
         var parts = ["左にスワイプで削除できます。"]
         if items.count > 1 { parts.append("「編集」で順番を入れ替えられます。") }
         if mode == .image && items.contains(where: \.content.isImage) {
-            parts.append("「補正」でトリミング・台形補正・明るさなどを調整できます。")
+            parts.append("「補正」でトリミング・台形補正・色・回転を確認できます。")
         }
         return parts.joined(separator: "")
     }
@@ -467,16 +511,11 @@ struct ImportSheet: View {
 
         Task {
             var failures = 0
+            var newIDs: [UUID] = []
             for pickerItem in selection {
                 do {
-                    if let data = try await pickerItem.loadTransferable(type: Data.self) {
-                        let content = try await Task.detached(priority: .userInitiated) {
-                            try ImportProcessor.stageImageData(data, sessionID: session)
-                        }.value
-                        await appendStaged(content, name: "写真 \(items.count + 1)", isScan: false)
-                    } else {
-                        failures += 1
-                    }
+                    let piece = try await Self.loadPhoto(pickerItem, sessionID: session)
+                    newIDs += await appendStaged([piece])
                 } catch {
                     failures += 1
                 }
@@ -485,7 +524,34 @@ struct ImportSheet: View {
             if failures > 0 {
                 alertMessage = "\(failures)件の写真を読み込めませんでした。"
             }
+            await presentReview(for: newIDs)
         }
+    }
+
+    private static func loadPhoto(_ pickerItem: PhotosPickerItem, sessionID: UUID) async throws -> StagedPiece {
+        if let picked = try? await pickerItem.loadTransferable(type: PickedPhotoFile.self) {
+            let url = picked.url
+            defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+            let result = try await Task.detached(priority: .userInitiated) { () throws -> (StagedContent, String) in
+                let source = CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary)
+                let name = ImportNaming.photoName(fileName: url.lastPathComponent, source: source)
+                guard let content = try ImportProcessor.stageFile(at: url, sessionID: sessionID, rasterizePDF: false).first else {
+                    throw ImportError.unreadableImage
+                }
+                return (content, name)
+            }.value
+            return StagedPiece(content: result.0, name: result.1)
+        }
+
+        guard let data = try await pickerItem.loadTransferable(type: Data.self) else {
+            throw ImportError.unreadableImage
+        }
+        let result = try await Task.detached(priority: .userInitiated) { () throws -> (StagedContent, String) in
+            let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary)
+            let name = ImportNaming.photoName(fileName: nil, source: source)
+            return (try ImportProcessor.stageImageData(data, sessionID: sessionID), name)
+        }.value
+        return StagedPiece(content: result.0, name: result.1)
     }
 
     private func stageFiles(_ result: Result<[URL], Error>) {
@@ -499,17 +565,31 @@ struct ImportSheet: View {
         }
         guard !urls.isEmpty else { return }
         let session = sessionID
+        let rasterize = mode == .image
         pendingLoads += urls.count
 
         Task {
             var failures = 0
             var lastError: Error?
+            var newIDs: [UUID] = []
             for url in urls {
                 do {
-                    let content = try await Task.detached(priority: .userInitiated) {
-                        try ImportProcessor.stageFile(at: url, sessionID: session)
+                    let contents = try await Task.detached(priority: .userInitiated) {
+                        try ImportProcessor.stageFile(at: url, sessionID: session, rasterizePDF: rasterize)
                     }.value
-                    await appendStaged(content, name: url.deletingPathExtension().lastPathComponent, isScan: false)
+                    let name = ImportNaming.fileName(for: url)
+                    let groupID = UUID()
+                    let isPDF = url.pathExtension.lowercased() == "pdf"
+                    let pieces = contents.enumerated().map { index, content in
+                        StagedPiece(
+                            content: content,
+                            name: name,
+                            groupID: groupID,
+                            pageLabel: contents.count > 1 ? "\(index + 1)ページ目" : nil,
+                            allowsAutoTrim: !isPDF
+                        )
+                    }
+                    newIDs += await appendStaged(pieces)
                 } catch {
                     failures += 1
                     lastError = error
@@ -520,70 +600,60 @@ struct ImportSheet: View {
                 let detail = lastError?.localizedDescription ?? ""
                 alertMessage = "\(failures)件を読み込めませんでした。\n\(detail)"
             }
+            await presentReview(for: newIDs)
         }
     }
 
-    private func stageScan(_ scan: VNDocumentCameraScan) {
-        let count = scan.pageCount
-        guard count > 0 else { return }
+    private func stageShots(_ shots: [CapturedShot]) {
+        guard !shots.isEmpty else { return }
         let session = sessionID
-        pendingLoads += count
+        pendingLoads += shots.count
 
         Task {
             var failures = 0
-            for index in 0..<count {
-                if let image = Self.uprightImage(scan.imageOfPage(at: index)) {
-                    do {
-                        let content = try await Task.detached(priority: .userInitiated) {
-                            try ImportProcessor.stageScannedImage(image, sessionID: session)
-                        }.value
-                        await appendStaged(content, name: "スキャン \(items.count + 1)", isScan: true)
-                    } catch {
-                        failures += 1
-                    }
-                } else {
+            var newIDs: [UUID] = []
+            for shot in shots {
+                let data = shot.data
+                do {
+                    let content = try await Task.detached(priority: .userInitiated) {
+                        try ImportProcessor.stageImageData(data, sessionID: session)
+                    }.value
+                    let piece = StagedPiece(content: content, name: ImportNaming.captureName(for: shot.date))
+                    newIDs += await appendStaged([piece])
+                } catch {
                     failures += 1
                 }
                 pendingLoads -= 1
             }
             if failures > 0 {
-                alertMessage = "\(failures)ページを読み込めませんでした。"
+                alertMessage = "\(failures)枚の写真を読み込めませんでした。"
             }
+            await presentReview(for: newIDs)
         }
     }
 
-    private static func uprightImage(_ image: UIImage) -> CGImage? {
-        if image.imageOrientation == .up, let cgImage = image.cgImage {
-            return cgImage
-        }
-        let format = UIGraphicsImageRendererFormat()
-        format.scale = 1
-        format.opaque = true
-        let size = CGSize(width: image.size.width * image.scale, height: image.size.height * image.scale)
-        return UIGraphicsImageRenderer(size: size, format: format).image { _ in
-            image.draw(in: CGRect(origin: .zero, size: size))
-        }.cgImage
-    }
+    private func appendStaged(_ pieces: [StagedPiece]) async -> [UUID] {
+        let autoCorrect = mode == .image
+        var ids: [UUID] = []
+        for piece in pieces {
+            let content = piece.content
+            let allowsTrim = piece.allowsAutoTrim
+            let result = await Task.detached(priority: .userInitiated) { () -> (ImageAdjustment, UIImage?) in
+                var adjustment = ImageAdjustment()
+                if autoCorrect, case .image(let url, _) = content {
+                    adjustment = ImageAdjuster.autoAdjustment(at: url, trims: allowsTrim)
+                }
+                return (adjustment, ImportThumbnailer.thumbnail(for: content, adjustment: autoCorrect ? adjustment : nil))
+            }.value
 
-    private func appendStaged(_ content: StagedContent, name: String, isScan: Bool) async {
-        let shouldDetect = mode == .image && content.isImage && !isScan
-        let result = await Task.detached(priority: .userInitiated) { () -> (Quad?, UIImage?) in
-            var adjustment = ImageAdjustment()
-            var detected: Quad?
-            if shouldDetect, case .image(let url, _) = content {
-                detected = ImportThumbnailer.detectQuad(at: url)
-                if let detected { adjustment.quad = detected }
-            }
-            return (detected, ImportThumbnailer.thumbnail(for: content, adjustment: adjustment))
-        }.value
-
-        var item = StagedItem(content: content, name: name, isScan: isScan)
-        if let quad = result.0 {
-            item.adjustment.quad = quad
-            item.wasAutoCorrected = true
+            var item = StagedItem(content: content, name: piece.name, groupID: piece.groupID, pageLabel: piece.pageLabel)
+            item.adjustment = result.0
+            item.wasAutoCorrected = !result.0.isIdentity
+            item.thumbnail = result.1
+            items.append(item)
+            ids.append(item.id)
         }
-        item.thumbnail = result.1
-        items.append(item)
+        return ids
     }
 
     private func deleteItems(at offsets: IndexSet) {
@@ -595,16 +665,34 @@ struct ImportSheet: View {
 
     // MARK: - Correction
 
-    private func openEditor(_ item: StagedItem) {
-        guard case .image(let url, _) = item.content else { return }
-        editorTarget = EditorTarget(id: item.id, url: url, adjustment: item.adjustment)
+    private func presentReview(for newIDs: [UUID]) async {
+        guard mode == .image else { return }
+        let firstImage = newIDs.first { id in
+            items.contains { $0.id == id && $0.content.isImage }
+        }
+        guard let firstImage else { return }
+        try? await Task.sleep(for: .milliseconds(450))
+        guard reviewSession == nil, !isBusy else { return }
+        openReview(startingAt: firstImage)
     }
 
-    private func updateAdjustment(_ id: UUID, _ adjustment: ImageAdjustment) {
-        guard let index = items.firstIndex(where: { $0.id == id }) else { return }
-        items[index].adjustment = adjustment
-        items[index].wasAutoCorrected = false
-        refreshThumbnail(id)
+    private func openReview(startingAt id: UUID) {
+        let entries = items.compactMap { item -> ScanReviewEntry? in
+            guard case .image(let url, _) = item.content else { return nil }
+            return ScanReviewEntry(id: item.id, url: url, adjustment: item.adjustment)
+        }
+        guard !entries.isEmpty else { return }
+        reviewSession = ReviewSession(entries: entries, initialID: id)
+    }
+
+    private func applyReview(_ adjustments: [UUID: ImageAdjustment]) {
+        for (id, adjustment) in adjustments {
+            guard let index = items.firstIndex(where: { $0.id == id }),
+                  items[index].adjustment != adjustment else { continue }
+            items[index].adjustment = adjustment
+            items[index].wasAutoCorrected = false
+            refreshThumbnail(id)
+        }
     }
 
     private func refreshThumbnail(_ id: UUID) {
@@ -621,101 +709,64 @@ struct ImportSheet: View {
         }
     }
 
-    private func refreshAllThumbnails() {
-        for item in items where item.content.isImage {
-            refreshThumbnail(item.id)
-        }
-    }
-
-    private func autoCorrectUnadjusted() {
-        let targets = items.filter { $0.content.isImage && !$0.isScan && $0.adjustment.isIdentity }
-        for target in targets {
-            guard case .image(let url, _) = target.content else { continue }
-            let id = target.id
-            Task {
-                let quad = await Task.detached(priority: .userInitiated) {
-                    ImportThumbnailer.detectQuad(at: url)
-                }.value
-                guard let quad, let index = items.firstIndex(where: { $0.id == id }),
-                      items[index].adjustment.isIdentity else { return }
-                items[index].adjustment.quad = quad
-                items[index].wasAutoCorrected = true
-                refreshThumbnail(id)
-            }
-        }
-    }
-
     // MARK: - Commit
 
     private func commit() {
         guard !items.isEmpty, !isBusy else { return }
         let applyCorrection = mode == .image
         let jobs = items.map { item in
-            let trimmed = item.name.trimmingCharacters(in: .whitespacesAndNewlines)
-            return ImportJob(
+            ImportJob(
                 content: item.content,
                 adjustment: applyCorrection && item.content.isImage ? item.adjustment : nil,
-                name: trimmed.isEmpty ? "無題" : trimmed
+                name: item.name,
+                groupID: item.groupID
             )
         }
         let finalMode = mode
-        let combinedTitle = resolvedCombinedName
-        let separate = isNewDocument && jobs.count > 1 && combineStyle == .separate
-        isCommitting = true
+        let separate = isNewDocument && groupCount > 1 && combineStyle == .separate
+        commitStatus = "保存中…"
 
         Task {
             var failures = 0
             var lastError: Error?
             var created: [StudyDocument] = []
+            var detectionTargets: [(StudyDocument, [DocumentPage])] = []
 
             switch destination {
             case .existing(let document):
-                var pages: [ImportedPage] = []
-                for job in jobs {
-                    switch await Self.commitJob(job, documentID: document.uuid) {
-                    case .success(let result): pages.append(contentsOf: result)
-                    case .failure(let error):
-                        failures += 1
-                        lastError = error
-                    }
-                }
-                DocumentPageWriter.append(pages, to: document, context: modelContext)
+                let result = await Self.commitJobs(jobs, documentID: document.uuid)
+                failures += result.failures
+                lastError = result.lastError ?? lastError
+                let newPages = DocumentPageWriter.append(result.pages, to: document, context: modelContext)
+                detectionTargets.append((document, newPages))
 
             case .new(let folder):
-                if separate {
-                    for job in jobs {
-                        let documentID = UUID()
-                        switch await Self.commitJob(job, documentID: documentID) {
-                        case .success(let pages):
-                            if !pages.isEmpty {
-                                created.append(makeDocument(id: documentID, name: job.name, mode: finalMode, folder: folder, pages: pages))
-                            }
-                        case .failure(let error):
-                            failures += 1
-                            lastError = error
-                        }
-                    }
-                } else {
+                let groups = separate ? Self.grouped(jobs) : [jobs]
+                for group in groups {
+                    guard let first = group.first else { continue }
                     let documentID = UUID()
-                    var pages: [ImportedPage] = []
-                    for job in jobs {
-                        switch await Self.commitJob(job, documentID: documentID) {
-                        case .success(let result): pages.append(contentsOf: result)
-                        case .failure(let error):
-                            failures += 1
-                            lastError = error
-                        }
-                    }
-                    if !pages.isEmpty {
-                        created.append(makeDocument(id: documentID, name: combinedTitle, mode: finalMode, folder: folder, pages: pages))
-                    }
+                    let result = await Self.commitJobs(group, documentID: documentID)
+                    failures += result.failures
+                    lastError = result.lastError ?? lastError
+                    guard !result.pages.isEmpty else { continue }
+                    let document = makeDocument(id: documentID, name: first.name, mode: finalMode, folder: folder, pages: result.pages)
+                    created.append(document)
+                    detectionTargets.append((document, document.sortedPages))
                 }
             }
 
             try? modelContext.save()
             ImportProcessor.removeStaging(for: sessionID)
             items = []
-            isCommitting = false
+
+            if detectionTargets.contains(where: { !$0.1.isEmpty }) {
+                commitStatus = "暗記箇所を自動検出中…"
+                for (document, pages) in detectionTargets where !pages.isEmpty {
+                    await AutoMaskDetector.apply(to: document, pages: pages, context: modelContext)
+                }
+                try? modelContext.save()
+            }
+            commitStatus = nil
 
             if failures > 0 {
                 finishedDocuments = created
@@ -727,14 +778,36 @@ struct ImportSheet: View {
         }
     }
 
-    private static func commitJob(_ job: ImportJob, documentID: UUID) async -> Result<[ImportedPage], Error> {
-        await Task.detached(priority: .userInitiated) {
-            do {
-                return .success(try ImportProcessor.commit(job.content, adjustment: job.adjustment, documentID: documentID))
-            } catch {
-                return .failure(error)
+    private static func grouped(_ jobs: [ImportJob]) -> [[ImportJob]] {
+        var order: [UUID] = []
+        var groups: [UUID: [ImportJob]] = [:]
+        for job in jobs {
+            if groups[job.groupID] == nil { order.append(job.groupID) }
+            groups[job.groupID, default: []].append(job)
+        }
+        return order.compactMap { groups[$0] }
+    }
+
+    private static func commitJobs(_ jobs: [ImportJob], documentID: UUID) async -> (pages: [ImportedPage], failures: Int, lastError: Error?) {
+        var pages: [ImportedPage] = []
+        var failures = 0
+        var lastError: Error?
+        for job in jobs {
+            let result = await Task.detached(priority: .userInitiated) { () -> Result<[ImportedPage], Error> in
+                do {
+                    return .success(try ImportProcessor.commit(job.content, adjustment: job.adjustment, documentID: documentID))
+                } catch {
+                    return .failure(error)
+                }
+            }.value
+            switch result {
+            case .success(let committed): pages.append(contentsOf: committed)
+            case .failure(let error):
+                failures += 1
+                lastError = error
             }
-        }.value
+        }
+        return (pages, failures, lastError)
     }
 
     private func makeDocument(id: UUID, name: String, mode: DocumentMode, folder: Folder?, pages: [ImportedPage]) -> StudyDocument {

@@ -72,8 +72,41 @@ enum ColorDetector {
     static let workingLongSide: CGFloat = 1600
 
     static func detect(source: PageSource, colors: [DetectionColor]) -> [CGRect] {
-        guard !colors.isEmpty, let image = renderImage(for: source) else { return [] }
+        guard !colors.isEmpty, let image = renderImage(for: source, longSide: workingLongSide) else { return [] }
         return detect(in: image, colors: colors)
+    }
+
+    static let analysisLongSide: CGFloat = 800
+
+    /// Counts, per detection color, the matching pixels that remain after thin lines are removed.
+    static func coverage(source: PageSource) -> (counts: [Int], total: Int)? {
+        guard let image = renderImage(for: source, longSide: analysisLongSide) else { return nil }
+        let width = image.width
+        let height = image.height
+        guard width > 8, height > 8, let pixels = rgbaPixels(of: image) else { return nil }
+        let colors = DetectionColor.allCases
+        let count = width * height
+        let (classes, present) = classify(pixels, count: count, table: lookupTable(for: colors))
+        var counts = [Int](repeating: 0, count: colors.count)
+        for index in colors.indices {
+            let bit = UInt8(1) << UInt8(index)
+            guard present & bit != 0 else { continue }
+            var mask = extractMask(classes, bit: bit)
+            removeLines(in: &mask, width: width, height: height)
+            counts[index] = mask.reduce(0) { $0 + Int($1) }
+        }
+        return (counts, count)
+    }
+
+    /// Picks the colors that appear often enough to be study targets.
+    static func suggestedColors(counts: [Int], total: Int, strictness: Double = 1) -> [DetectionColor] {
+        guard total > 0 else { return [] }
+        return DetectionColor.allCases.enumerated().compactMap { index, color in
+            guard index < counts.count else { return nil }
+            let fraction = Double(counts[index]) / Double(total)
+            let threshold = (color.isMarker ? 0.002 : 0.0005) * strictness
+            return fraction >= threshold ? color : nil
+        }
     }
 
     static func detect(in image: CGImage, colors requested: [DetectionColor]) -> [CGRect] {
@@ -82,38 +115,13 @@ enum ColorDetector {
         let height = image.height
         guard !colors.isEmpty, width > 8, height > 8, let pixels = rgbaPixels(of: image) else { return [] }
         let count = width * height
-        let table = lookupTable(for: colors)
-
-        var classes = [UInt8](repeating: 0, count: count)
-        var present: UInt8 = 0
-        pixels.withUnsafeBufferPointer { px in
-            table.withUnsafeBufferPointer { lut in
-                classes.withUnsafeMutableBufferPointer { out in
-                    var found: UInt8 = 0
-                    for index in 0..<count {
-                        let base = index &* 4
-                        let key = (Int(px[base] >> 3) << 10) | (Int(px[base &+ 1] >> 3) << 5) | Int(px[base &+ 2] >> 3)
-                        let value = lut[key]
-                        out[index] = value
-                        found |= value
-                    }
-                    present = found
-                }
-            }
-        }
+        let (classes, present) = classify(pixels, count: count, table: lookupTable(for: colors))
 
         var boxes: [CGRect] = []
         for (colorIndex, color) in colors.enumerated() {
             let bit = UInt8(1) << UInt8(colorIndex)
             guard present & bit != 0 else { continue }
-            var mask = [UInt8](repeating: 0, count: count)
-            classes.withUnsafeBufferPointer { source in
-                mask.withUnsafeMutableBufferPointer { target in
-                    for index in 0..<count where source[index] & bit != 0 {
-                        target[index] = 1
-                    }
-                }
-            }
+            var mask = extractMask(classes, bit: bit)
             removeLines(in: &mask, width: width, height: height)
             boxes.append(contentsOf: regions(in: mask, width: width, height: height, color: color))
         }
@@ -133,6 +141,39 @@ enum ColorDetector {
     }
 
     // MARK: - Color classification
+
+    private static func classify(_ pixels: [UInt8], count: Int, table: [UInt8]) -> ([UInt8], UInt8) {
+        var classes = [UInt8](repeating: 0, count: count)
+        var present: UInt8 = 0
+        pixels.withUnsafeBufferPointer { px in
+            table.withUnsafeBufferPointer { lut in
+                classes.withUnsafeMutableBufferPointer { out in
+                    var found: UInt8 = 0
+                    for index in 0..<count {
+                        let base = index &* 4
+                        let key = (Int(px[base] >> 3) << 10) | (Int(px[base &+ 1] >> 3) << 5) | Int(px[base &+ 2] >> 3)
+                        let value = lut[key]
+                        out[index] = value
+                        found |= value
+                    }
+                    present = found
+                }
+            }
+        }
+        return (classes, present)
+    }
+
+    private static func extractMask(_ classes: [UInt8], bit: UInt8) -> [UInt8] {
+        var mask = [UInt8](repeating: 0, count: classes.count)
+        classes.withUnsafeBufferPointer { source in
+            mask.withUnsafeMutableBufferPointer { target in
+                for index in 0..<source.count where source[index] & bit != 0 {
+                    target[index] = 1
+                }
+            }
+        }
+        return mask
+    }
 
     private static func lookupTable(for colors: [DetectionColor]) -> [UInt8] {
         var table = [UInt8](repeating: 0, count: 32 * 32 * 32)
@@ -401,16 +442,16 @@ enum ColorDetector {
 
     // MARK: - Rendering
 
-    private static func renderImage(for source: PageSource) -> CGImage? {
+    private static func renderImage(for source: PageSource, longSide: CGFloat) -> CGImage? {
         switch source {
         case .image(let url):
-            return PageImageLoader.downsampledImage(at: url, maxPixelSize: Int(workingLongSide))?.cgImage
+            return PageImageLoader.downsampledImage(at: url, maxPixelSize: Int(longSide))?.cgImage
         case .pdf(let url, let pageIndex):
             guard let document = CGPDFDocument(url as CFURL),
                   let page = document.page(at: pageIndex + 1) else { return nil }
             let size = PDFPageGeometry.displaySize(of: page)
             guard size.width > 0, size.height > 0 else { return nil }
-            let pixelWidth = (workingLongSide * min(1, size.width / size.height)).rounded()
+            let pixelWidth = (longSide * min(1, size.width / size.height)).rounded()
             return PageImageLoader.renderPDFPage(page, pixelWidth: pixelWidth)?.cgImage
         }
     }

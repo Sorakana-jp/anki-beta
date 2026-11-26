@@ -45,13 +45,11 @@ enum LibraryItem: Identifiable {
 }
 
 private enum NamePrompt {
-    case newDocument(DocumentMode)
     case newFolder
     case rename(LibraryItem)
 
     var title: String {
         switch self {
-        case .newDocument: "新規ファイル"
         case .newFolder: "新規フォルダ"
         case .rename: "名前を変更"
         }
@@ -59,7 +57,6 @@ private enum NamePrompt {
 
     var message: String {
         switch self {
-        case .newDocument(let mode): mode.title
         case .newFolder: "フォルダ名を入力してください"
         case .rename(let item): "「\(item.name)」の新しい名前"
         }
@@ -130,32 +127,10 @@ struct FolderContentView: View {
                 Menu {
                     ForEach(DocumentMode.allCases, id: \.self) { mode in
                         Button {
-                            showPrompt(.newDocument(mode), text: "")
+                            importRequest = ImportRequest(source: nil, mode: mode)
                         } label: {
                             Label("\(mode.title)で新規作成", systemImage: mode.systemImage)
                         }
-                    }
-                    Divider()
-                    Menu {
-                        if ImportSource.isCameraAvailable {
-                            Button {
-                                importRequest = ImportRequest(source: .camera, mode: .image)
-                            } label: {
-                                Label("カメラでスキャン", systemImage: "doc.viewfinder")
-                            }
-                        }
-                        Button {
-                            importRequest = ImportRequest(source: .photos, mode: .image)
-                        } label: {
-                            Label("写真から", systemImage: "photo.on.rectangle")
-                        }
-                        Button {
-                            importRequest = ImportRequest(source: .files, mode: .material)
-                        } label: {
-                            Label("ファイルから（PDF・画像）", systemImage: "folder")
-                        }
-                    } label: {
-                        Label("取り込んで新規作成", systemImage: "square.and.arrow.down")
                     }
                     Divider()
                     Button {
@@ -303,14 +278,6 @@ struct FolderContentView: View {
         guard let prompt = namePrompt else { return }
         let trimmed = nameText.trimmingCharacters(in: .whitespacesAndNewlines)
         switch prompt {
-        case .newDocument(let mode):
-            let document = StudyDocument(name: trimmed.isEmpty ? "新規ファイル" : trimmed, mode: mode)
-            modelContext.insert(document)
-            document.folder = folder
-            try? modelContext.save()
-            namePrompt = nil
-            path.append(.document(document))
-            return
         case .newFolder:
             let newFolder = Folder(name: trimmed.isEmpty ? "新規フォルダ" : trimmed)
             modelContext.insert(newFolder)

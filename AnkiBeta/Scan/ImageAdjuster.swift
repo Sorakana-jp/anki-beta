@@ -189,4 +189,32 @@ enum ImageAdjuster {
         guard width > 0.2, height > 0.2 else { return nil }
         return quad
     }
+
+    /// Default scan-mode correction: readability enhancement plus an axis-aligned rectangular trim.
+    static func autoAdjustment(at url: URL, trims: Bool) -> ImageAdjustment {
+        var adjustment = ImageAdjustment()
+        adjustment.filter = .enhance
+        guard trims,
+              let image = PageImageLoader.downsampledImage(at: url, maxPixelSize: 1200)?.cgImage,
+              let quad = detectQuad(in: image),
+              !quad.isFull else { return adjustment }
+        adjustment.quad = boundingRectangle(of: quad)
+        return adjustment
+    }
+
+    static func boundingRectangle(of quad: Quad) -> Quad {
+        let xs = (0..<4).map { quad[$0].x }
+        let ys = (0..<4).map { quad[$0].y }
+        let minX = min(max(xs.min() ?? 0, 0), 1)
+        let maxX = min(max(xs.max() ?? 1, 0), 1)
+        let minY = min(max(ys.min() ?? 0, 0), 1)
+        let maxY = min(max(ys.max() ?? 1, 0), 1)
+        guard maxX - minX > 0.2, maxY - minY > 0.2 else { return .full }
+        return Quad(
+            topLeft: CGPoint(x: minX, y: minY),
+            topRight: CGPoint(x: maxX, y: minY),
+            bottomRight: CGPoint(x: maxX, y: maxY),
+            bottomLeft: CGPoint(x: minX, y: maxY)
+        )
+    }
 }
