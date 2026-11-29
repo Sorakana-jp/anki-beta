@@ -138,13 +138,6 @@ enum ImageAdjuster {
             if let output = sharpen.outputImage {
                 image = output.cropped(to: baseExtent)
             }
-            // CIDocumentEnhancer calibrates against the whole input frame, so a page photographed
-            // with a lot of surrounding background (rather than filling the frame) can come out
-            // visibly flatter than one that's tightly framed. Measure the actual result and stretch
-            // its tonal range back out; an already well-corrected image is left effectively untouched.
-            if let leveled = autoLevels(image, extent: baseExtent) {
-                image = leveled
-            }
         }
 
         if adjustment.brightness != 0 || adjustment.contrast != 1 {
@@ -158,81 +151,6 @@ enum ImageAdjuster {
             }
         }
         return image
-    }
-
-    /// Adaptive levels stretch: measures the enhanced image's actual tonal range on a tiny
-    /// downsample and remaps it toward full black/white, correcting under-corrected inputs
-    /// without doing anything meaningful to inputs whose range is already close to full.
-    private static func autoLevels(_ image: CIImage, extent: CGRect) -> CIImage? {
-        guard extent.width >= 8, extent.height >= 8 else { return nil }
-        let maxDimension: CGFloat = 96
-        let scale = min(maxDimension / extent.width, maxDimension / extent.height, 1)
-        guard scale > 0 else { return nil }
-        let small = image.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
-        guard let cgSmall = context.createCGImage(small, from: small.extent.integral),
-              let histogram = luminanceHistogram(of: cgSmall) else { return nil }
-
-        let low = percentileLevel(histogram, percentile: 0.02)
-        let high = percentileLevel(histogram, percentile: 0.98)
-        // Skip when there's no real headroom to recover: a range that's already close to full
-        // (or degenerate) would gain nothing from stretching and risks amplifying noise.
-        guard high > low, high - low < 230, (low > 6 || high < 248) else { return nil }
-
-        let toneCurve = CIFilter.toneCurve()
-        toneCurve.inputImage = image
-        let lowN = CGFloat(low) / 255
-        let highN = CGFloat(high) / 255
-        toneCurve.point0 = CGPoint(x: 0, y: 0)
-        toneCurve.point1 = CGPoint(x: lowN, y: 0.02)
-        toneCurve.point2 = CGPoint(x: (lowN + highN) / 2, y: 0.5)
-        toneCurve.point3 = CGPoint(x: highN, y: 0.98)
-        toneCurve.point4 = CGPoint(x: 1, y: 1)
-        return toneCurve.outputImage?.cropped(to: extent)
-    }
-
-    private static func luminanceHistogram(of image: CGImage) -> [Int]? {
-        let width = image.width
-        let height = image.height
-        guard width > 0, height > 0 else { return nil }
-        let bytesPerPixel = 4
-        let bytesPerRow = width * bytesPerPixel
-        var buffer = [UInt8](repeating: 0, count: bytesPerRow * height)
-        guard let bitmapContext = CGContext(
-            data: &buffer,
-            width: width,
-            height: height,
-            bitsPerComponent: 8,
-            bytesPerRow: bytesPerRow,
-            space: CGColorSpaceCreateDeviceRGB(),
-            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-        ) else { return nil }
-        bitmapContext.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
-
-        var histogram = [Int](repeating: 0, count: 256)
-        var offset = 0
-        for _ in 0..<(width * height) {
-            let r = Int(buffer[offset])
-            let g = Int(buffer[offset + 1])
-            let b = Int(buffer[offset + 2])
-            let luminance = (r * 299 + g * 587 + b * 114) / 1000
-            histogram[min(max(luminance, 0), 255)] += 1
-            offset += bytesPerPixel
-        }
-        return histogram
-    }
-
-    private static func percentileLevel(_ histogram: [Int], percentile: Double) -> Int {
-        let total = histogram.reduce(0, +)
-        guard total > 0 else { return 0 }
-        let target = Double(total) * percentile
-        var cumulative = 0
-        for (level, count) in histogram.enumerated() {
-            cumulative += count
-            if Double(cumulative) >= target {
-                return level
-            }
-        }
-        return 255
     }
 
     static func render(_ adjustment: ImageAdjustment, image: CGImage) -> CGImage? {
