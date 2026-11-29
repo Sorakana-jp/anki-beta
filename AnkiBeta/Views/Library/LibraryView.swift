@@ -77,6 +77,26 @@ private struct MoveRequest: Identifiable {
     let isBulk: Bool
 }
 
+private enum LibrarySortOption: String, CaseIterable, Identifiable {
+    case standard
+    case nameAscending
+    case nameDescending
+    case updatedDescending
+    case updatedAscending
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .standard: "標準"
+        case .nameAscending: "名前（A→Z）"
+        case .nameDescending: "名前（Z→A）"
+        case .updatedDescending: "更新日時が新しい順"
+        case .updatedAscending: "更新日時が古い順"
+        }
+    }
+}
+
 struct FolderContentView: View {
     @Environment(\.modelContext) private var modelContext
     let folder: Folder?
@@ -89,20 +109,27 @@ struct FolderContentView: View {
     @State private var nameText = ""
     @State private var moveTarget: MoveRequest?
     @State private var deleteTarget: LibraryItem?
+    @State private var exportTarget: StudyDocument?
     @State private var importRequest: ImportRequest?
     @State private var pendingOpenDocument: StudyDocument?
     @State private var isSelecting = false
     @State private var selectedIDs: Set<PersistentIdentifier> = []
     @State private var isConfirmingBulkDelete = false
+    @State private var searchText = ""
+    @State private var sortOption: LibrarySortOption = .standard
 
     var body: some View {
         Group {
             if subfolders.isEmpty && documents.isEmpty {
-                ContentUnavailableView(
-                    folder == nil ? "ファイルがありません" : "このフォルダは空です",
-                    systemImage: folder == nil ? "tray" : "folder",
-                    description: Text("右上の + からファイルやフォルダを作成できます。")
-                )
+                if !searchText.isEmpty {
+                    ContentUnavailableView.search(text: searchText)
+                } else {
+                    ContentUnavailableView(
+                        folder == nil ? "ファイルがありません" : "このフォルダは空です",
+                        systemImage: folder == nil ? "tray" : "folder",
+                        description: Text("右上の + からファイルやフォルダを作成できます。")
+                    )
+                }
             } else {
                 List {
                     if !subfolders.isEmpty {
@@ -128,6 +155,7 @@ struct FolderContentView: View {
         }
         .navigationTitle(isSelecting ? "\(selectedIDs.count)件選択" : (folder?.name ?? "暗記ノート"))
         .navigationBarBackButtonHidden(isSelecting)
+        .searchable(text: $searchText, prompt: "名前で検索")
         .toolbar {
             if isSelecting {
                 ToolbarItem(placement: .topBarLeading) {
@@ -155,6 +183,17 @@ struct FolderContentView: View {
                     .disabled(selectedIDs.isEmpty)
                 }
             } else {
+            ToolbarItem(placement: .topBarLeading) {
+                Menu {
+                    Picker("並び替え", selection: $sortOption) {
+                        ForEach(LibrarySortOption.allCases) { option in
+                            Text(option.title).tag(option)
+                        }
+                    }
+                } label: {
+                    Label("並び替え", systemImage: "arrow.up.arrow.down")
+                }
+            }
             ToolbarItem(placement: .topBarTrailing) {
                 Menu {
                     ForEach(DocumentMode.allCases, id: \.self) { mode in
@@ -218,6 +257,9 @@ struct FolderContentView: View {
                 pendingOpenDocument = created.count == 1 ? created.first : nil
             }
         }
+        .sheet(item: $exportTarget) { document in
+            ExportSheet(document: document)
+        }
     }
 
     private func openPendingDocument() {
@@ -229,13 +271,37 @@ struct FolderContentView: View {
     // MARK: - Data
 
     private var subfolders: [Folder] {
-        allFolders
-            .filter { $0.parent?.persistentModelID == folder?.persistentModelID }
-            .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        var result = allFolders.filter { $0.parent?.persistentModelID == folder?.persistentModelID }
+        if !searchText.isEmpty {
+            result = result.filter { $0.name.localizedCaseInsensitiveContains(searchText) }
+        }
+        // Folders have no updatedAt, so date-based sort options leave them in their usual
+        // name order instead of claiming an update time they don't track.
+        switch sortOption {
+        case .nameDescending:
+            return result.sorted { $0.name.localizedStandardCompare($1.name) == .orderedDescending }
+        default:
+            return result.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        }
     }
 
     private var documents: [StudyDocument] {
-        allDocuments.filter { $0.folder?.persistentModelID == folder?.persistentModelID }
+        var result = allDocuments.filter { $0.folder?.persistentModelID == folder?.persistentModelID }
+        if !searchText.isEmpty {
+            result = result.filter { $0.name.localizedCaseInsensitiveContains(searchText) }
+        }
+        switch sortOption {
+        case .standard:
+            return result
+        case .nameAscending:
+            return result.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        case .nameDescending:
+            return result.sorted { $0.name.localizedStandardCompare($1.name) == .orderedDescending }
+        case .updatedDescending:
+            return result.sorted { $0.updatedAt > $1.updatedAt }
+        case .updatedAscending:
+            return result.sorted { $0.updatedAt < $1.updatedAt }
+        }
     }
 
     private var isShowingPrompt: Binding<Bool> {
@@ -313,6 +379,13 @@ struct FolderContentView: View {
             showPrompt(.rename(item), text: item.name)
         } label: {
             Label("名前を変更", systemImage: "pencil")
+        }
+        if case .document(let document) = item {
+            Button {
+                exportTarget = document
+            } label: {
+                Label("保存", systemImage: "square.and.arrow.up")
+            }
         }
         Button {
             moveTarget = MoveRequest(items: [item], isBulk: false)
