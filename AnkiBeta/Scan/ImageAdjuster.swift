@@ -80,10 +80,13 @@ struct ImageAdjustment: Equatable, Sendable {
     var quad = Quad.full
     var quarterTurns = 0
     var filter = ToneFilter.original
+    var correctUnevenLighting = false
     var brightness = 0.0
     var contrast = 1.0
 
-    var isIdentity: Bool { self == ImageAdjustment() }
+    var isIdentity: Bool {
+        quad == .full && quarterTurns == 0 && filter == .original && brightness == 0 && contrast == 1
+    }
 }
 
 enum ImageAdjuster {
@@ -116,12 +119,10 @@ enum ImageAdjuster {
         let baseExtent = image.extent
 
         if adjustment.filter == .enhance {
-            if let enhancer = CIFilter(name: "CIDocumentEnhancer") {
-                enhancer.setValue(image, forKey: kCIInputImageKey)
-                enhancer.setValue(1.0, forKey: "inputAmount")
-                if let output = enhancer.outputImage {
-                    image = output.cropped(to: baseExtent)
-                }
+            if adjustment.correctUnevenLighting, let output = ScanLighting.correct(image) {
+                image = output
+            } else if let output = ScanLighting.standard(image) {
+                image = output
             } else {
                 let controls = CIFilter.colorControls()
                 controls.inputImage = image
@@ -209,8 +210,12 @@ enum ImageAdjuster {
         var adjustment = ImageAdjustment()
         adjustment.filter = .enhance
         guard trims,
-              let image = PageImageLoader.downsampledImage(at: url, maxPixelSize: 1200)?.cgImage,
-              let quad = detectQuad(in: image),
+              let image = PageImageLoader.downsampledImage(at: url, maxPixelSize: 1200)?.cgImage else {
+            return adjustment
+        }
+        // Keep the decision stable across thumbnail, review and full-resolution export.
+        adjustment.correctUnevenLighting = ScanLighting.needsCorrection(CIImage(cgImage: image), context: context)
+        guard let quad = detectQuad(in: image),
               !quad.isFull else { return adjustment }
         adjustment.quad = boundingRectangle(of: quad)
         return adjustment

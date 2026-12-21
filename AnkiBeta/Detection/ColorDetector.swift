@@ -123,7 +123,16 @@ enum ColorDetector {
             guard present & bit != 0 else { continue }
             var mask = extractMask(classes, bit: bit)
             removeLines(in: &mask, width: width, height: height)
-            boxes.append(contentsOf: regions(in: mask, width: width, height: height, color: color))
+            let candidates = regions(in: mask, width: width, height: height, color: color)
+            if color == .red {
+                for rect in candidates {
+                    boxes.append(contentsOf: RedTextBoundary.split(
+                        rect, mask: mask, pixels: pixels, width: width
+                    ))
+                }
+            } else {
+                boxes.append(contentsOf: candidates)
+            }
         }
 
         let imageWidth = CGFloat(width)
