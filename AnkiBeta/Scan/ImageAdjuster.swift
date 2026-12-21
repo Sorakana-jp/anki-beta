@@ -92,7 +92,7 @@ struct ImageAdjustment: Equatable, Sendable {
 enum ImageAdjuster {
     static let context = CIContext(options: [.cacheIntermediates: false])
 
-    static func apply(_ adjustment: ImageAdjustment, to input: CIImage) -> CIImage {
+    private static func framed(_ adjustment: ImageAdjustment, input: CIImage) -> CIImage {
         var image = input
         let inputExtent = input.extent
 
@@ -115,7 +115,11 @@ enum ImageAdjuster {
         case 3: image = image.oriented(.left)
         default: break
         }
-        image = image.transformed(by: CGAffineTransform(translationX: -image.extent.minX, y: -image.extent.minY))
+        return image.transformed(by: CGAffineTransform(translationX: -image.extent.minX, y: -image.extent.minY))
+    }
+
+    static func apply(_ adjustment: ImageAdjustment, to input: CIImage) -> CIImage {
+        var image = framed(adjustment, input: input)
         let baseExtent = image.extent
 
         if adjustment.filter == .enhance {
@@ -155,20 +159,23 @@ enum ImageAdjuster {
     }
 
     static func render(_ adjustment: ImageAdjustment, image: CGImage) -> CGImage? {
-        let output = apply(adjustment, to: CIImage(cgImage: image))
+        renderOutput(apply(adjustment, to: CIImage(cgImage: image)))
+    }
+
+    private static func renderOutput(_ output: CIImage) -> CGImage? {
         let extent = output.extent.integral
         guard extent.width >= 1, extent.height >= 1 else { return nil }
-        return context.createCGImage(output, from: extent)
+        if let rendered = context.createCGImage(output, from: extent) { return rendered }
+        // Retry the same filter chain if the default renderer cannot allocate the frame.
+        let fallback = CIContext(options: [.useSoftwareRenderer: true, .cacheIntermediates: false])
+        return fallback.createCGImage(output, from: extent)
     }
 
     static func renderFile(from source: URL, adjustment: ImageAdjustment, to destination: URL) throws -> Double {
         guard let input = CIImage(contentsOf: source, options: [.applyOrientationProperty: true]) else {
             throw ImportError.unreadableImage
         }
-        let output = apply(adjustment, to: input)
-        let extent = output.extent.integral
-        guard extent.width >= 1, extent.height >= 1,
-              let cgImage = context.createCGImage(output, from: extent) else {
+        guard let cgImage = renderOutput(apply(adjustment, to: input)) else {
             throw ImportError.unreadableImage
         }
         try ImportProcessor.writeJPEG(cgImage, to: destination)
@@ -209,15 +216,20 @@ enum ImageAdjuster {
     static func autoAdjustment(at url: URL, trims: Bool) -> ImageAdjustment {
         var adjustment = ImageAdjustment()
         adjustment.filter = .enhance
-        guard trims,
-              let image = PageImageLoader.downsampledImage(at: url, maxPixelSize: 1200)?.cgImage else {
-            return adjustment
+        guard trims else { return adjustment }
+        let preview = PageImageLoader.downsampledImage(at: url, maxPixelSize: 1200)?.cgImage
+        if let preview, let quad = detectQuad(in: preview), !quad.isFull {
+            adjustment.quad = boundingRectangle(of: quad)
         }
-        // Keep the decision stable across thumbnail, review and full-resolution export.
-        adjustment.correctUnevenLighting = ScanLighting.needsCorrection(CIImage(cgImage: image), context: context)
-        guard let quad = detectQuad(in: image),
-              !quad.isFull else { return adjustment }
-        adjustment.quad = boundingRectangle(of: quad)
+        // Use the same orientation, resolution and crop as renderFile. A preview
+        // may lose thin strokes or include dark surroundings outside the page.
+        let input = CIImage(contentsOf: url, options: [.applyOrientationProperty: true])
+            ?? preview.map { CIImage(cgImage: $0) }
+        if let input {
+            adjustment.correctUnevenLighting = ScanLighting.needsCorrection(
+                framed(adjustment, input: input), context: context
+            )
+        }
         return adjustment
     }
 

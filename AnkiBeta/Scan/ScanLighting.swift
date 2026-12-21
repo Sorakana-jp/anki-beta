@@ -11,11 +11,11 @@ enum ScanLighting {
     }
 
     static func needsCorrection(_ image: CIImage, context: CIContext) -> Bool {
-        guard let enhanced = standard(image),
-              let space = CGColorSpace(name: CGColorSpace.sRGB) else { return false }
+        guard let space = CGColorSpace(name: CGColorSpace.sRGB) else { return false }
 
         // Sample in sRGB so the thresholds refer to displayed brightness.
-        let side = 160
+        // Keep thin printed strokes visible in the sample.
+        let side = 480
         let count = side * side
         func sample(_ input: CIImage) -> [UInt8] {
             let frame = input.extent
@@ -30,13 +30,15 @@ enum ScanLighting {
                            format: .RGBA8, colorSpace: space)
             return pixels
         }
-        return shouldReplace(source: sample(image), output: sample(enhanced))
+        let source = sample(image)
+        return shouldReplace(source: source, output: standard(image).map(sample) ?? source)
     }
 
     static func shouldReplace(source: [UInt8], output: [UInt8]) -> Bool {
         guard !source.isEmpty, source.count == output.count, source.count % 4 == 0 else { return false }
         var grayPaper = 0
         var brightnessGain = 0
+        var dimPaper = 0
         var darkDetail = 0
         var crushed = 0
         var white = 0
@@ -50,17 +52,18 @@ enum ScanLighting {
             if (145...222).contains(before) {
                 grayPaper += 1
                 brightnessGain += after - before
+                if after < 215 { dimPaper += 1 }
             }
             if before < 125 { darkDetail += 1 }
             if (60...145).contains(before) && after < 24 { crushed += 1 }
         }
         let count = source.count / 4
-        // Require a predominantly gray page with little gain and almost no white,
-        // or substantial loss of previously visible midtones on a document.
-        let unchanged = grayPaper * 100 >= count * 55 && white * 10 < count && darkDetail * 100 >= count
-            && brightnessGain < grayPaper * 10
+        // A relative gain can still leave most of a dim page gray. Check the
+        // resulting paper level, excluding dark ink and already white pages.
+        let stillDim = grayPaper * 100 >= count * 55 && white * 10 < count && darkDetail * 100 >= count
+            && (brightnessGain < grayPaper * 10 || dimPaper * 4 >= grayPaper * 3)
         let lostShadows = grayPaper * 4 >= count && crushed * 100 >= count * 8
-        return unchanged || lostShadows
+        return stillDim || lostShadows
     }
 
     static func correct(_ image: CIImage) -> CIImage? {

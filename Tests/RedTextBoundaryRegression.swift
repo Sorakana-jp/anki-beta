@@ -38,4 +38,29 @@ precondition(sample(ink: black, repeatMark: true).count == 3)
 precondition(sample(ink: nil) == [frame])
 precondition(sample(ink: red) == [frame])
 precondition(sample(ink: black, short: true) == [frame])
+
+// Both lines occupy one dilated region. The black prefix/suffix must not
+// inherit the neighboring line's width, even when punctuation nearly touches.
+private func pairedLines(_ top: Range<Int>, _ bottom: Range<Int>, gap: Int) -> [CGRect] {
+    var pixels = [UInt8](repeating: 255, count: width * height * 4)
+    var mask = [UInt8](repeating: 0, count: width * height)
+    for y in 2..<(height - 2) {
+        if (20..<(20 + gap)).contains(y) { continue }
+        let range = y < 20 ? top : bottom
+        for x in 3..<137 {
+            let index = y * width + x
+            let isRed = range.contains(x)
+            mask[index] = isRed ? 1 : 0
+            for channel in 0..<3 { pixels[index * 4 + channel] = isRed ? red[channel] : black[channel] }
+        }
+    }
+    return RedTextBoundary.split(frame, mask: mask, pixels: pixels, width: width)
+}
+
+let example = pairedLines(25..<137, 3..<88, gap: 2)
+precondition(example.count == 2 && example[0].minX >= 23 && example[1].maxX <= 90)
+precondition(example[0].maxY <= example[1].minY)
+let assistance = pairedLines(3..<79, 3..<137, gap: 4)
+precondition(assistance.count == 2 && assistance[0].maxX <= 81 && assistance[1].maxX >= 137)
+precondition(pairedLines(3..<137, 3..<137, gap: 0) == [frame])
 print("Red text boundary checks passed")

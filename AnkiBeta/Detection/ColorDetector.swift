@@ -137,7 +137,9 @@ enum ColorDetector {
 
         let imageWidth = CGFloat(width)
         let imageHeight = CGFloat(height)
-        return mergeOverlapping(boxes)
+        // Adjacent red lines can share an edge after splitting. Only combine
+        // masks of different runs/colors when they share actual area.
+        return mergeRepeatedly(boxes) { !$0.intersection($1).isEmpty }
             .sorted { ($0.minY, $0.minX) < ($1.minY, $1.minX) }
             .map { rect in
                 CGRect(

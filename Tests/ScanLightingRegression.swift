@@ -10,6 +10,9 @@ let grayPage = grayPixels(180, 80) + grayPixels(40, 20)
 let whitePage = grayPixels(245, 80) + grayPixels(10, 20)
 let shadowPage = grayPixels(180, 80) + grayPixels(90, 20)
 precondition(ScanLighting.shouldReplace(source: grayPage, output: grayPage))
+// A modest increase in brightness does not necessarily whiten the paper.
+precondition(ScanLighting.shouldReplace(source: grayPage, output: grayPixels(198, 80) + grayPixels(40, 20)))
+precondition(!ScanLighting.shouldReplace(source: grayPage, output: grayPixels(225, 80) + grayPixels(40, 20)))
 precondition(ScanLighting.shouldReplace(source: shadowPage, output: whitePage))
 precondition(!ScanLighting.shouldReplace(source: grayPage, output: whitePage))
 precondition(!ScanLighting.shouldReplace(source: whitePage, output: whitePage))
@@ -59,4 +62,15 @@ check("2", screenshot: CGRect(x: 68, y: 777, width: 734, height: 502),
       region: CGRect(x: 153, y: 107, width: 1226, height: 854))
 check("2-2", screenshot: CGRect(x: 68, y: 757, width: 734, height: 543),
       region: CGRect(x: 310, y: 321, width: 118, height: 499))
+for name in ["4-1", "4-2"] {
+    let source = load(name)
+    let original = pixels(source)
+    precondition(ScanLighting.shouldReplace(source: original, output: original), name)
+    let local = ScanLighting.needsCorrection(source, context: context)
+    let output = local ? ScanLighting.correct(source) : ScanLighting.standard(source)
+    guard let output else { fatalError(name) }
+    let rendered = pixels(output)
+    precondition(!ScanLighting.shouldReplace(source: original, output: rendered), name)
+    print(name, local ? "local" : "standard")
+}
 print("ScanLighting regression checks passed")
