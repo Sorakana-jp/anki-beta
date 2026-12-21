@@ -9,6 +9,7 @@ xcuserdata/
 # ios-builder
 dist/
 bugs_report/
+AGENTS.md
 
 # Signing secrets (never commit)
 *.p12
