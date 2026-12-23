@@ -32,3 +32,13 @@ macOS でプロジェクト直下から次のコマンドを実行すると、�
 ```sh
 cat AnkiBeta/Detection/RedTextBoundary.swift Tests/RedTextBoundaryRegression.swift | xcrun swift -
 ```
+
+## 青マーカーの自動検出
+
+暗く写った水色と補正後の鮮やかな水色も検出します。上下のマーカーが斜めに並び、外接する長方形が少し重なる場合でも、別の行として扱います。青ペンも選択している場合は、青マーカーで覆った範囲を青ペンの検出から除外します。
+
+macOS でプロジェクト直下から次のコマンドを実行すると、`bugs_report` の bug1・bug2・bug3 の元画像を使って、青マーカー単独・青ペン併用・自動選択の検出結果を確認できます。
+
+```sh
+cat AnkiBeta/Detection/RedTextBoundary.swift AnkiBeta/Detection/ColorDetector.swift Tests/BlueMarkerRegression.swift | xcrun swift -
+```

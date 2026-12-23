@@ -1,6 +1,8 @@
 import CoreGraphics
 import Foundation
+#if canImport(UIKit)
 import UIKit
+#endif
 
 enum DetectionColor: String, CaseIterable, Identifiable, Sendable {
     case red
@@ -61,7 +63,9 @@ enum DetectionColor: String, CaseIterable, Identifiable, Sendable {
         case .greenMarker:
             return h > 70 && h <= 170 && s >= 0.22 && v >= 0.35
         case .blueMarker:
-            return h > 170 && h <= 255 && s >= 0.12 && s <= 0.85 && v >= 0.65
+            // A cyan highlighter can be dim on paper or nearly saturated after scanning.
+            let cyan = h >= 182 && h <= 205 && s >= 0.35 && v >= 0.35
+            return cyan || (h > 170 && h <= 255 && s >= 0.12 && s <= 0.85 && v >= 0.65)
         case .bluePen:
             return h > 195 && h <= 260 && s >= 0.40 && v >= 0.15 && v < 0.85
         }
@@ -70,17 +74,22 @@ enum DetectionColor: String, CaseIterable, Identifiable, Sendable {
 
 enum ColorDetector {
     static let workingLongSide: CGFloat = 1600
+    static let analysisLongSide: CGFloat = 800
 
+    #if canImport(UIKit)
     static func detect(source: PageSource, colors: [DetectionColor]) -> [CGRect] {
         guard !colors.isEmpty, let image = renderImage(for: source, longSide: workingLongSide) else { return [] }
         return detect(in: image, colors: colors)
     }
 
-    static let analysisLongSide: CGFloat = 800
-
-    /// Counts, per detection color, the matching pixels that remain after thin lines are removed.
     static func coverage(source: PageSource) -> (counts: [Int], total: Int)? {
         guard let image = renderImage(for: source, longSide: analysisLongSide) else { return nil }
+        return coverage(in: image)
+    }
+    #endif
+
+    /// Counts, per detection color, the matching pixels that remain after thin lines are removed.
+    static func coverage(in image: CGImage) -> (counts: [Int], total: Int)? {
         let width = image.width
         let height = image.height
         guard width > 8, height > 8, let pixels = rgbaPixels(of: image) else { return nil }
@@ -117,12 +126,30 @@ enum ColorDetector {
         let count = width * height
         let (classes, present) = classify(pixels, count: count, table: lookupTable(for: colors))
 
+        // Resolve highlighter bands first, regardless of selection order. The
+        // blue pen range overlaps them and its wider dilation can bridge lines.
+        var blueMarkers: [CGRect] = []
+        if let index = colors.firstIndex(of: .blueMarker) {
+            let bit = UInt8(1) << UInt8(index)
+            if present & bit != 0 {
+                var mask = extractMask(classes, bit: bit)
+                removeLines(in: &mask, width: width, height: height)
+                blueMarkers = regions(in: mask, width: width, height: height, color: .blueMarker)
+            }
+        }
         var boxes: [CGRect] = []
-        for (colorIndex, color) in colors.enumerated() {
+        for (colorIndex, color) in colors.enumerated() where color != .blueMarker {
             let bit = UInt8(1) << UInt8(colorIndex)
             guard present & bit != 0 else { continue }
             var mask = extractMask(classes, bit: bit)
             removeLines(in: &mask, width: width, height: height)
+            if color == .bluePen {
+                for rect in blueMarkers {
+                    for y in Int(rect.minY)..<Int(rect.maxY) {
+                        for x in Int(rect.minX)..<Int(rect.maxX) { mask[y * width + x] = 0 }
+                    }
+                }
+            }
             let candidates = regions(in: mask, width: width, height: height, color: color)
             if color == .red {
                 for rect in candidates {
@@ -135,11 +162,22 @@ enum ColorDetector {
             }
         }
 
+        // Slanted strokes can have overlapping bounding boxes despite an
+        // unmarked gap. Keep isolated blue bands out of cross-color union.
+        var isolated: [CGRect] = []
+        let otherColors = boxes
+        for marker in blueMarkers {
+            if otherColors.contains(where: { !$0.intersection(marker).isEmpty }) {
+                boxes.append(marker)
+            } else {
+                isolated.append(marker)
+            }
+        }
         let imageWidth = CGFloat(width)
         let imageHeight = CGFloat(height)
         // Adjacent red lines can share an edge after splitting. Only combine
         // masks of different runs/colors when they share actual area.
-        return mergeRepeatedly(boxes) { !$0.intersection($1).isEmpty }
+        return (isolated + mergeRepeatedly(boxes) { !$0.intersection($1).isEmpty })
             .sorted { ($0.minY, $0.minX) < ($1.minY, $1.minX) }
             .map { rect in
                 CGRect(
@@ -285,8 +323,8 @@ enum ColorDetector {
 
     private static func regions(in mask: [UInt8], width: Int, height: Int, color: DetectionColor) -> [CGRect] {
         let unit = Double(min(width, height))
-        let radiusX = max(2, Int(unit * (color.isMarker ? 0.006 : 0.010)))
-        let radiusY = max(1, Int(unit * (color.isMarker ? 0.004 : 0.003)))
+        let radiusX = color == .blueMarker ? 1 : max(2, Int(unit * (color.isMarker ? 0.006 : 0.010)))
+        let radiusY = color == .blueMarker ? 1 : max(1, Int(unit * (color.isMarker ? 0.004 : 0.003)))
         let minPixels = max(8, Int(unit * unit * (color.isMarker ? 0.00006 : 0.00001)))
         let minSide = max(3, Int(unit * 0.006))
         let lineThickness = max(2, Int(unit * 0.006))
@@ -362,6 +400,10 @@ enum ColorDetector {
             }
         }
 
+        if color == .blueMarker {
+            // Rejoin interruptions from dark glyphs only within the same line.
+            return mergeLineNeighbors(boxes, gapFactor: 0.1)
+        }
         let grouped = mergeLineNeighbors(boxes, gapFactor: color.isMarker ? 0.4 : 0.6)
         return mergeOverlapping(grouped)
     }
@@ -453,6 +495,7 @@ enum ColorDetector {
 
     // MARK: - Rendering
 
+    #if canImport(UIKit)
     private static func renderImage(for source: PageSource, longSide: CGFloat) -> CGImage? {
         switch source {
         case .image(let url):
@@ -466,6 +509,8 @@ enum ColorDetector {
             return PageImageLoader.renderPDFPage(page, pixelWidth: pixelWidth)?.cgImage
         }
     }
+
+    #endif
 
     private static func rgbaPixels(of image: CGImage) -> [UInt8]? {
         let width = image.width
