@@ -653,15 +653,19 @@ final class MaskView: UIView {
     }
 
     func configure(color: UIColor, isCovered: Bool, isSelected: Bool, showsHandles: Bool) {
-        if isCovered {
-            backgroundColor = color
-            layer.borderColor = (isSelected ? UIColor.systemBlue : color).cgColor
-            baseBorderWidth = isSelected ? 3 : 0
+        let style = MaskAppearance(isCovered: isCovered, isSelected: isSelected)
+        var red: CGFloat = 0, green: CGFloat = 0, blue: CGFloat = 0
+        if isCovered, color.getRed(&red, green: &green, blue: &blue, alpha: nil) {
+            backgroundColor = UIColor(
+                red: style.fillChannel(red), green: style.fillChannel(green),
+                blue: style.fillChannel(blue), alpha: style.fillAlpha
+            )
         } else {
-            backgroundColor = color.withAlphaComponent(0.06)
-            layer.borderColor = (isSelected ? UIColor.systemBlue : color.withAlphaComponent(0.8)).cgColor
-            baseBorderWidth = isSelected ? 3 : 1.5
+            backgroundColor = color.withAlphaComponent(style.fillAlpha)
         }
+        let border = isSelected ? UIColor.systemBlue : color
+        layer.borderColor = border.withAlphaComponent(style.borderAlpha).cgColor
+        baseBorderWidth = style.borderWidth
         for handle in handles {
             handle.isHidden = !showsHandles
         }

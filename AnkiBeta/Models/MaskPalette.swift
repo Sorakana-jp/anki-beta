@@ -7,6 +7,20 @@ struct MaskColorOption: Identifiable, Hashable {
     var id: String { hex }
 }
 
+struct MaskAppearance {
+    let isCovered: Bool
+    let isSelected: Bool
+
+    var borderWidth: CGFloat { isSelected ? 3 : 1.5 }
+    var borderAlpha: CGFloat { isSelected || isCovered ? 1 : 0.8 }
+    var fillAlpha: CGFloat { isCovered ? 1 : 0.10 }
+
+    // Mix with white instead of reducing opacity so the answer stays hidden.
+    func fillChannel(_ channel: CGFloat) -> CGFloat {
+        isCovered ? channel + (1 - channel) * 0.24 : channel
+    }
+}
+
 enum MaskPalette {
     static let colors: [MaskColorOption] = [
         MaskColorOption(name: "赤", hex: "E53935"),
