@@ -128,13 +128,25 @@ enum ColorDetector {
 
         // Resolve highlighter bands first, regardless of selection order. The
         // blue pen range overlaps them and its wider dilation can bridge lines.
+        // Don't let a separately detected color bridge a verified separator
+        // during the final overlap merge.
+        var isolated: [CGRect] = []
         var blueMarkers: [CGRect] = []
+        var coveredByBlue: [CGRect] = []
         if let index = colors.firstIndex(of: .blueMarker) {
             let bit = UInt8(1) << UInt8(index)
             if present & bit != 0 {
                 var mask = extractMask(classes, bit: bit)
                 removeLines(in: &mask, width: width, height: height)
-                blueMarkers = regions(in: mask, width: width, height: height, color: .blueMarker)
+                for band in regions(in: mask, width: width, height: height, color: .blueMarker) {
+                    let parts = MaskSeparator.split(band, mask: mask, pixels: pixels, width: width, marker: true)
+                    coveredByBlue.append(contentsOf: parts)
+                    if parts.count > 1 {
+                        isolated.append(contentsOf: parts)
+                    } else {
+                        blueMarkers.append(band)
+                    }
+                }
             }
         }
         var boxes: [CGRect] = []
@@ -144,7 +156,7 @@ enum ColorDetector {
             var mask = extractMask(classes, bit: bit)
             removeLines(in: &mask, width: width, height: height)
             if color == .bluePen {
-                for rect in blueMarkers {
+                for rect in coveredByBlue {
                     for y in Int(rect.minY)..<Int(rect.maxY) {
                         for x in Int(rect.minX)..<Int(rect.maxX) { mask[y * width + x] = 0 }
                     }
@@ -153,9 +165,12 @@ enum ColorDetector {
             let candidates = regions(in: mask, width: width, height: height, color: color)
             if color == .red {
                 for rect in candidates {
-                    boxes.append(contentsOf: RedTextBoundary.split(
-                        rect, mask: mask, pixels: pixels, width: width
-                    ))
+                    let parts = RedTextBoundary.split(rect, mask: mask, pixels: pixels, width: width)
+                    if parts.count > 1 {
+                        isolated.append(contentsOf: parts)
+                    } else {
+                        boxes.append(rect)
+                    }
                 }
             } else {
                 boxes.append(contentsOf: candidates)
@@ -164,7 +179,6 @@ enum ColorDetector {
 
         // Slanted strokes can have overlapping bounding boxes despite an
         // unmarked gap. Keep isolated blue bands out of cross-color union.
-        var isolated: [CGRect] = []
         let otherColors = boxes
         for marker in blueMarkers {
             if otherColors.contains(where: { !$0.intersection(marker).isEmpty }) {

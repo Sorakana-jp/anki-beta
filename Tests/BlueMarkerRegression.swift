@@ -1,4 +1,4 @@
-// Run the app's detection pipeline on the supplied source images. See README.md.
+// cat AnkiBeta/Detection/RedTextBoundary.swift AnkiBeta/Detection/ColorDetector.swift Tests/BlueMarkerRegression.swift | xcrun swift -
 import CoreGraphics
 import Foundation
 import ImageIO
@@ -60,15 +60,19 @@ precondition(!DetectionColor.blueMarker.matches(hue: 193, saturation: 0.06, valu
 precondition(DetectionColor.bluePen.matches(hue: 230, saturation: 0.75, value: 0.50))
 
 // A small interruption by handwriting should not fragment a continuous band.
-private func interruptedBand(_ color: CGColor) -> CGImage {
+private func interruptedBand(_ color: CGColor, letter: Bool = false, continuous: Bool = false) -> CGImage {
     let context = CGContext(data: nil, width: 600, height: 400, bitsPerComponent: 8,
                             bytesPerRow: 2400, space: CGColorSpace(name: CGColorSpace.sRGB)!,
                             bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)!
     context.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
     context.fill(CGRect(x: 0, y: 0, width: 600, height: 400))
     context.setFillColor(color)
-    context.fill(CGRect(x: 100, y: 150, width: 200, height: 30))
+    context.fill(CGRect(x: 100, y: 150, width: continuous ? 400 : 200, height: 30))
     context.fill(CGRect(x: 305, y: 150, width: 195, height: 30))
+    if letter {
+        context.setFillColor(CGColor(red: 0.9, green: 0.1, blue: 0.1, alpha: 1))
+        context.fill(CGRect(x: 301, y: 158, width: 3, height: 14))
+    }
     return context.makeImage()!
 }
 let pale = interruptedBand(CGColor(red: 0.67, green: 0.78, blue: 0.96, alpha: 1))
@@ -77,4 +81,10 @@ let navy = interruptedBand(CGColor(red: 0.14, green: 0.20, blue: 0.55, alpha: 1)
 let penOnly = ColorDetector.detect(in: navy, colors: [.bluePen])
 precondition(penOnly.count == 1 && ColorDetector.detect(in: navy, colors: [.blueMarker]).isEmpty)
 precondition(ColorDetector.detect(in: navy, colors: [.blueMarker, .bluePen]) == penOnly)
+let cyan = CGColor(red: 0.10, green: 0.62, blue: 0.78, alpha: 1)
+let interrupted = interruptedBand(cyan, letter: true)
+precondition(ColorDetector.detect(in: interrupted, colors: [.blueMarker]).count == 2)
+precondition(ColorDetector.detect(in: interrupted, colors: [.blueMarker, .red]).count == 3)
+let uninterrupted = interruptedBand(cyan, letter: true, continuous: true)
+precondition(ColorDetector.detect(in: uninterrupted, colors: [.blueMarker, .red]).count == 1)
 print("Blue marker regression checks passed")

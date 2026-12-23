@@ -1,4 +1,4 @@
-// Run together with RedTextBoundary.swift as described in README.md.
+// cat AnkiBeta/Detection/RedTextBoundary.swift Tests/RedTextBoundaryRegression.swift | xcrun swift -
 import Foundation
 
 private let width = 140
@@ -38,6 +38,50 @@ precondition(sample(ink: black, repeatMark: true).count == 3)
 precondition(sample(ink: nil) == [frame])
 precondition(sample(ink: red) == [frame])
 precondition(sample(ink: black, short: true) == [frame])
+
+private let green: [UInt8] = [20, 160, 45, 255]
+private let blue: [UInt8] = [20, 160, 205, 255]
+private let white: [UInt8] = [255, 255, 255, 255]
+private enum Mark { case comma, colon, bracket, letter }
+
+private func separated(_ mark: Mark, ink: [UInt8], paper: [UInt8] = white,
+                       marker: Bool = false, continuous: Bool = false) -> Bool {
+    let target = marker ? blue : red
+    var pixels: [UInt8] = []
+    var mask: [UInt8] = []
+    for y in 0..<height {
+        for x in 0..<width {
+            let band = (2..<38).contains(y) && (continuous || !(58..<82).contains(x))
+            let glyph: Bool
+            switch mark {
+            case .comma: glyph = (27..<34).contains(y) && (39..<43).contains(x - y)
+            case .colon: glyph = (68..<72).contains(x) && ((15..<19).contains(y) || (29..<33).contains(y))
+            case .bracket: glyph = abs(x - 66 - (y - 20) * (y - 20) / 40) < 2
+            case .letter: glyph = (9..<31).contains(y) && (62..<78).contains(x)
+                && (x < 65 || x > 74 || (18..<22).contains(y))
+            }
+            let pixel = glyph ? ink : (band ? target : paper)
+            pixels.append(contentsOf: pixel)
+            mask.append(pixel == target ? 1 : 0)
+        }
+    }
+    let result = MaskSeparator.split(frame, mask: mask, pixels: pixels, width: width, marker: marker)
+    if result == [frame] { return false }
+    precondition(result.count == 2 && result[0].maxX <= 66 && result[1].minX >= 71)
+    return true
+}
+
+precondition(separated(.comma, ink: black))
+precondition(separated(.colon, ink: black))
+precondition(separated(.bracket, ink: white, paper: blue))
+precondition(separated(.letter, ink: green))
+precondition(separated(.colon, ink: blue))
+precondition(!separated(.comma, ink: red))
+precondition(!separated(.colon, ink: white))
+precondition(separated(.letter, ink: red, marker: true))
+precondition(separated(.colon, ink: green, marker: true))
+precondition(!separated(.letter, ink: red, marker: true, continuous: true))
+precondition(!separated(.colon, ink: white, marker: true))
 
 // Both lines occupy one dilated region. The black prefix/suffix must not
 // inherit the neighboring line's width, even when punctuation nearly touches.

@@ -4,7 +4,7 @@ enum RedTextBoundary {
     /// Inspect the original red mask after dilation and grouping have joined nearby words.
     static func split(_ rect: CGRect, mask: [UInt8], pixels: [UInt8], width: Int) -> [CGRect] {
         lines(in: rect, mask: mask, width: width).flatMap {
-            splitPunctuation($0, mask: mask, pixels: pixels, width: width)
+            MaskSeparator.split($0, mask: mask, pixels: pixels, width: width)
         }
     }
 
@@ -60,63 +60,121 @@ enum RedTextBoundary {
         guard let upper = line(0..<cut), let lower = line(cut..<h) else { return [rect] }
         return [upper, lower]
     }
+}
 
-    private static func splitPunctuation(_ rect: CGRect, mask: [UInt8], pixels: [UInt8], width: Int) -> [CGRect] {
+enum MaskSeparator {
+    /// Only inspect gaps between two runs of the target color. For a marker,
+    /// even a strip of ink above or below a printed letter connects the band.
+    static func split(_ rect: CGRect, mask: [UInt8], pixels: [UInt8], width: Int,
+                      marker: Bool = false) -> [CGRect] {
         let height = Int(rect.height)
         guard height >= 6, rect.width > rect.height else { return [rect] }
 
-        let left = Int(rect.minX)
-        let right = Int(rect.maxX)
-        // Ignore underlines and the padding above and below the text.
-        let inset = height / 8
-        let rows = (Int(rect.minY) + inset)..<(Int(rect.maxY) - inset)
+        let left = Int(rect.minX), right = Int(rect.maxX)
+        let top = Int(rect.minY)
+        let inset = height * 16 / 100
+        let rows = (top + inset)..<(top + height - inset)
+        let search = marker ? (top..<(top + height)) : rows
         var start = left
         var gapStart = left
-        var firstDark = right
-        var lastDark = left
-        var tallest = 0
         var parts: [CGRect] = []
 
         for x in left..<right {
-            var hasRed = false
-            var dark = 0
-            for y in rows {
-                let index = y * width + x
-                if mask[index] != 0 {
-                    hasRed = true
-                    break
-                }
-                let offset = index * 4
-                let r = Int(pixels[offset]), g = Int(pixels[offset + 1]), b = Int(pixels[offset + 2])
-                let brightest = max(r, g, b)
-                if brightest < 135 && brightest - min(r, g, b) < 45 { dark += 1 }
-            }
-
-            if !hasRed {
-                if dark > 0 {
-                    firstDark = min(firstDark, x)
-                    lastDark = x
-                    tallest = max(tallest, dark)
-                }
-                continue
-            }
-
-            // A narrow, tall black stroke between red runs, not a space or a dot.
+            guard search.contains(where: { mask[$0 * width + x] != 0 }) else { continue }
             let gap = x - gapStart
             if gapStart > left, gap * 100 >= height * 15, gap <= height,
-               tallest * 100 >= height * 35, (lastDark - firstDark + 1) * 100 <= height * 45 {
-                let end = max(gapStart, firstDark - 1)
-                parts.append(CGRect(x: start, y: Int(rect.minY), width: end - start, height: height))
-                start = min(x, lastDark + 2)
+               let ink = separator(in: gapStart..<x, rows: rows, height: height, pixels: pixels, width: width) {
+                let end = max(gapStart, ink.lowerBound - 1)
+                parts.append(CGRect(x: start, y: top, width: end - start, height: height))
+                start = min(x, ink.upperBound + 1)
             }
             gapStart = x + 1
-            firstDark = right
-            lastDark = left
-            tallest = 0
+        }
+        guard !parts.isEmpty else { return [rect] }
+        parts.append(CGRect(x: start, y: top, width: right - start, height: height))
+        return parts
+    }
+
+    private static func separator(in columns: Range<Int>, rows: Range<Int>, height: Int,
+                                  pixels: [UInt8], width: Int) -> Range<Int>? {
+        // Use the median of a small grid to estimate the local paper or slide
+        // background. A white glyph on blue is as meaningful as black on white.
+        func median(_ channel: Int) -> Int {
+            var samples: [UInt8] = []
+            for i in 0..<5 {
+                let y = rows.lowerBound + (2 * i + 1) * rows.count / 10
+                for j in 0..<5 {
+                    let x = columns.lowerBound + (2 * j + 1) * columns.count / 10
+                    samples.append(pixels[(y * width + x) * 4 + channel])
+                }
+            }
+            return Int(samples.sorted()[12])
+        }
+        let red = median(0), green = median(1), blue = median(2)
+        // Ignore the antialiased fringe of the adjacent target text.
+        let margin = max(1, columns.count / 14)
+        var background = 0
+        var ink = Stroke()
+        for x in columns {
+            var count = 0
+            for y in rows {
+                let i = (y * width + x) * 4
+                let delta = max(abs(Int(pixels[i]) - red), abs(Int(pixels[i + 1]) - green),
+                                abs(Int(pixels[i + 2]) - blue))
+                if delta <= 48 { background += 1 }
+                if delta >= 90, x >= columns.lowerBound + margin, x < columns.upperBound - margin {
+                    ink.add(x, y)
+                    count += 1
+                }
+            }
+            ink.tallest = max(ink.tallest, count)
+        }
+        // A textured photograph without a stable background is not a separator.
+        guard background * 100 >= columns.count * rows.count * 38 else { return nil }
+        return ink.boundsIfGlyph(rows: rows, height: height)
+    }
+
+    private struct Stroke {
+        var left = Int.max
+        var right = -1
+        var top = Int.max
+        var bottom = -1
+        var tallest = 0
+        var firstX = Int.max
+        var lastX = -1
+        var ys: [Int] = []
+
+        mutating func add(_ x: Int, _ y: Int) {
+            left = min(left, x)
+            right = max(right, x)
+            if y < top {
+                top = y
+                firstX = x
+            }
+            if y >= bottom {
+                bottom = y
+                lastX = x
+            }
+            ys.append(y)
         }
 
-        guard !parts.isEmpty else { return [rect] }
-        parts.append(CGRect(x: start, y: Int(rect.minY), width: right - start, height: height))
-        return parts
+        func boundsIfGlyph(rows: Range<Int>, height: Int) -> Range<Int>? {
+            guard !ys.isEmpty else { return nil }
+            let bounds = left..<(right + 1)
+            let w = bounds.count
+            let span = bottom - top + 1
+            if tallest * 100 >= height * 35 && w * 100 <= height * 45 { return bounds }
+            if span * 2 >= height, w * 5 >= height, ys.count * 10 >= span * w { return bounds }
+            guard ys.count >= 3, w * 3 <= height else { return nil }
+            // Japanese comma near the baseline, sloping down to the right.
+            if top >= rows.lowerBound + rows.count / 2, span * 10 >= height,
+               span * 3 <= height, w * 8 >= height,
+               lastX - firstX >= max(1, height / 12) { return bounds }
+            // Two vertically separated dots, with an empty middle.
+            if w * 5 <= height, span * 4 >= height, span * 5 <= height * 3,
+               abs(lastX - firstX) <= max(1, height / 8),
+               ys.allSatisfy({ abs(2 * $0 - top - bottom) * 5 > span }) { return bounds }
+            return nil
+        }
     }
 }
