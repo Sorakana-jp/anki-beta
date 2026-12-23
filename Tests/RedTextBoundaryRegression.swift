@@ -107,4 +107,25 @@ precondition(example[0].maxY <= example[1].minY)
 let assistance = pairedLines(3..<79, 3..<137, gap: 4)
 precondition(assistance.count == 2 && assistance[0].maxX <= 81 && assistance[1].maxX >= 137)
 precondition(pairedLines(3..<137, 3..<137, gap: 0) == [frame])
+
+// bug5: two short runs on different lines share a few columns after dilation.
+private func shortRuns(_ top: Range<Int>, _ bottom: Range<Int>, gap: Int = 6) -> [CGRect] {
+    let rect = CGRect(x: 0, y: 0, width: 96, height: 52)
+    var mask = [UInt8](repeating: 0, count: 96 * 52)
+    for y in 3..<49 {
+        if (23..<(23 + gap)).contains(y) { continue }
+        let run = y < 23 ? top : bottom
+        for x in run { mask[y * 96 + x] = 1 }
+    }
+    let pixels = [UInt8](repeating: 255, count: mask.count * 4)
+    return RedTextBoundary.split(rect, mask: mask, pixels: pixels, width: 96)
+}
+
+let staggered = shortRuns(3..<35, 29..<93)
+precondition(staggered.count == 2 && staggered[0].maxY < staggered[1].minY)
+precondition(staggered[0].maxX <= 36 && staggered[1].minX >= 28)
+precondition(shortRuns(29..<93, 3..<35).count == 2)
+precondition(shortRuns(3..<35, 29..<93, gap: 0).count == 1)
+precondition(shortRuns(12..<84, 12..<84).count == 1)
+precondition(shortRuns(3..<15, 29..<93).count == 1)
 print("Red text boundary checks passed")

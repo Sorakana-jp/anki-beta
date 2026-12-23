@@ -13,7 +13,7 @@ enum RedTextBoundary {
     private static func lines(in rect: CGRect, mask: [UInt8], width: Int) -> [CGRect] {
         let h = Int(rect.height)
         let w = Int(rect.width)
-        guard h >= 14, w >= h * 2 else { return [rect] }
+        guard h >= 14, w > h else { return [rect] }
         let x = Int(rect.minX)
         let y = Int(rect.minY)
         var ink = [Int](repeating: 0, count: h)
@@ -39,7 +39,7 @@ enum RedTextBoundary {
         let sparseGap = ink[cut] * 100 <= w && (ink[cut - 1] + ink[cut + 1]) * 100 <= w * 6
         guard blankGap || sparseGap else { return [rect] }
 
-        func line(_ rows: Range<Int>) -> CGRect? {
+        func line(_ rows: Range<Int>) -> (box: CGRect, span: Int)? {
             guard let first = rows.first(where: { ink[$0] > 0 }),
                   let last = rows.last(where: { ink[$0] > 0 }), last > first else { return nil }
             // A single distant speck must not extend a row across black text.
@@ -50,15 +50,23 @@ enum RedTextBoundary {
             let span = r - l
             // Reject dots, rules, and gaps inside individual glyphs.
             let dense = rows.filter { ink[$0] * 20 >= span }.count
-            guard span >= h, dense * 2 >= rows.count else { return nil }
+            guard span * 2 >= h, dense * 2 >= rows.count else { return nil }
             let padding = max(1, (last - first + 1) / 16)
             let start = max(0, l - padding)
             let top = max(rows.lowerBound, first - padding)
             let bottom = min(rows.upperBound, last + 1 + padding)
-            return CGRect(x: x + start, y: y + top, width: min(w, r + padding) - start, height: bottom - top)
+            let box = CGRect(x: x + start, y: y + top, width: min(w, r + padding) - start, height: bottom - top)
+            return (box, span)
         }
         guard let upper = line(0..<cut), let lower = line(cut..<h) else { return [rect] }
-        return [upper, lower]
+        if w < h * 2 || min(upper.span, lower.span) < h {
+            // Short, staggered words can touch after dilation. Require blank
+            // rows and little horizontal overlap to avoid cutting one glyph.
+            let overlap = min(upper.box.maxX, lower.box.maxX) - max(upper.box.minX, lower.box.minX)
+            guard blankGap, lower.box.minY > upper.box.maxY,
+                  overlap * 2 <= min(upper.box.width, lower.box.width) else { return [rect] }
+        }
+        return [upper.box, lower.box]
     }
 }
 
