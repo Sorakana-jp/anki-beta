@@ -584,7 +584,7 @@ final class PageView: UIView {
         for mask in masks {
             let isSelected = mask.id == selectedMaskID
             maskViews[mask.id]?.configure(
-                color: UIColor(hex: mask.colorHex) ?? .systemRed,
+                colorHex: mask.colorHex,
                 isCovered: mask.isCovered,
                 isSelected: isSelected,
                 showsHandles: isEditing && isSelected
@@ -652,10 +652,13 @@ final class MaskView: UIView {
         }
     }
 
-    func configure(color: UIColor, isCovered: Bool, isSelected: Bool, showsHandles: Bool) {
+    func configure(colorHex: String, isCovered: Bool, isSelected: Bool, showsHandles: Bool) {
+        let color = UIColor(hex: colorHex) ?? .systemRed
         let style = MaskAppearance(isCovered: isCovered, isSelected: isSelected)
         var red: CGFloat = 0, green: CGFloat = 0, blue: CGFloat = 0
-        if isCovered, color.getRed(&red, green: &green, blue: &blue, alpha: nil) {
+        if let fill = style.fillOverride(for: colorHex), let pink = UIColor(hex: fill) {
+            backgroundColor = pink
+        } else if isCovered, color.getRed(&red, green: &green, blue: &blue, alpha: nil) {
             backgroundColor = UIColor(
                 red: style.fillChannel(red), green: style.fillChannel(green),
                 blue: style.fillChannel(blue), alpha: style.fillAlpha
